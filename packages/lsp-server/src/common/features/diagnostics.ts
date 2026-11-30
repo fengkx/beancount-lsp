@@ -34,6 +34,9 @@ interface DiagnosticsConfig {
 const DIAGNOSTIC_SOURCE_LOCAL = 'beancount-lsp (lsp)';
 const DIAGNOSTIC_SOURCE_BEANCHECK = 'beancount-lsp (beancheck)';
 
+const FLAGGED_TRANSACTION = 'flagged-transaction';
+const UNBALANCED_TRANSACTION = 'unbalanced-transaction';
+
 const ROOT_OPTION_NAMES = [
 	'name_assets',
 	'name_liabilities',
@@ -251,7 +254,13 @@ export class DiagnosticsFeature implements Feature {
 		const errors = this.beanMgr.getErrors();
 		const flags = this.beanMgr.getFlagged();
 
-		const addDiagnostic = (severity: DiagnosticSeverity, line: number, file: string, message: string) => {
+		const addDiagnostic = (
+			severity: DiagnosticSeverity,
+			line: number,
+			file: string,
+			message: string,
+			code?: string,
+		) => {
 			const range = {
 				start: { line: Math.max(line - 1, 0), character: 0 },
 				end: { line: Math.max(line, 1), character: 0 },
@@ -262,6 +271,7 @@ export class DiagnosticsFeature implements Feature {
 				range,
 				message,
 				source: DIAGNOSTIC_SOURCE_BEANCHECK,
+				...(code && { code }),
 			} as Diagnostic;
 
 			const uri = file.includes('://')
@@ -277,7 +287,8 @@ export class DiagnosticsFeature implements Feature {
 		};
 
 		errors.forEach((e) => {
-			addDiagnostic(DiagnosticSeverity.Error, e.line, e.file, e.message);
+			const code = /^Transaction does not balance: \(.+\)$/.test(e.message) ? UNBALANCED_TRANSACTION : undefined;
+			addDiagnostic(DiagnosticSeverity.Error, e.line, e.file, e.message, code);
 		});
 
 		flags.forEach((f) => {
@@ -285,7 +296,8 @@ export class DiagnosticsFeature implements Feature {
 				return;
 			}
 
-			addDiagnostic(DiagnosticSeverity.Warning, f.line, f.file, f.message);
+			const code = f.message.startsWith('Transaction has flag ') ? FLAGGED_TRANSACTION : undefined;
+			addDiagnostic(DiagnosticSeverity.Warning, f.line, f.file, f.message, code);
 		});
 		let suppressedCount = 0;
 		const diagnosticsByUri: Record<string, Diagnostic[]> = {};
@@ -429,6 +441,7 @@ export class DiagnosticsFeature implements Feature {
 						diagnostics.push({
 							severity: DiagnosticSeverity.Warning,
 							range: transaction.headerRange,
+							code: FLAGGED_TRANSACTION,
 							message: `transaction flagged with "!": ${document.getText(transaction.headerRange)}`,
 							source: DIAGNOSTIC_SOURCE_LOCAL,
 						});
@@ -469,6 +482,7 @@ export class DiagnosticsFeature implements Feature {
 						diagnostics.push({
 							severity: DiagnosticSeverity.Error,
 							range: transaction.headerRange,
+							code: UNBALANCED_TRANSACTION,
 							message: `Transaction does not balance: ${imbalanceMessages.join(', ')}`,
 							source: DIAGNOSTIC_SOURCE_LOCAL,
 						});
@@ -596,7 +610,24 @@ export class DiagnosticsFeature implements Feature {
 			}
 		});
 
-		return Array.from(seen.values());
+		// Only pair unique cross-source reports for known transaction rules on the same header.
+		const pairs = new Map<string, { local: Diagnostic[]; beancheck: Diagnostic[] }>();
+		const merged = new Set(seen.values());
+		for (const diagnostic of merged) {
+			if (diagnostic.code !== FLAGGED_TRANSACTION && diagnostic.code !== UNBALANCED_TRANSACTION) continue;
+			const key = `${diagnostic.code}:${diagnostic.range.start.line}`;
+			const pair = pairs.get(key) ?? { local: [], beancheck: [] };
+			if (diagnostic.source === DIAGNOSTIC_SOURCE_LOCAL) pair.local.push(diagnostic);
+			if (diagnostic.source === DIAGNOSTIC_SOURCE_BEANCHECK) pair.beancheck.push(diagnostic);
+			pairs.set(key, pair);
+		}
+		for (const { local, beancheck } of pairs.values()) {
+			if (local.length !== 1 || beancheck.length !== 1) continue;
+			merged.delete(local[0]!);
+			merged.delete(beancheck[0]!);
+			merged.add({ ...beancheck[0]!, range: local[0]!.range });
+		}
+		return [...merged];
 	}
 
 	private async loadDiagnosticsConfig(

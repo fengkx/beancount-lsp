@@ -16,7 +16,7 @@
 		"watch": "tsup --watch --onSuccess \"node scripts/prepare-client-assets.js\"",
 		"typecheck": "tsc --noEmit true",
 		"test": "vitest run",
-		"test:wasm": "cross-env BEANCOUNT_WASM_PARSE_INTEGRATION=1 vitest run src/test/browser/incremental-parse-cache.wasm.test.ts",
+		"test:wasm": "cross-env BEANCOUNT_WASM_PARSE_INTEGRATION=1 vitest run src/test/browser/*.wasm.test.ts",
 		"test:watch": "vitest",
 		"test:coverage": "vitest run --coverage",
 		"prepublishOnly": "npm run build:npm"
