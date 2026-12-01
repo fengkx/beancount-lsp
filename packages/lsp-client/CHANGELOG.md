@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.0.190
+
+- chore(lsp-client): bump version to 0.0.190 ([3a573da](https://github.com/fengkx/beancount-lsp/commit/3a573da))
+- fix(lsp-server): deduplicate overlapping transaction diagnostics ([f74a14d](https://github.com/fengkx/beancount-lsp/commit/f74a14d))
+
 ## v0.0.189
 
 - chore(lsp-client): bump version to 0.0.189 ([807dc1c](https://github.com/fengkx/beancount-lsp/commit/807dc1c))
