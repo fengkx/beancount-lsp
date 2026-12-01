@@ -2,6 +2,13 @@
 
 ## v0.0.192
 
+- fix(lsp-client): resize icon to marketplace dimensions ([541bea0](https://github.com/fengkx/beancount-lsp/commit/541bea0))
+- docs: update CHANGELOG.md for v0.0.192 ([029caff](https://github.com/fengkx/beancount-lsp/commit/029caff))
+- chore(lsp-client): bump version to 0.0.192 ([d47121d](https://github.com/fengkx/beancount-lsp/commit/d47121d))
+- fix(lsp-client): compress icon to meet the marketplace size limit ([ef8063a](https://github.com/fengkx/beancount-lsp/commit/ef8063a))
+
+## v0.0.192
+
 - chore(lsp-client): bump version to 0.0.192 ([d47121d](https://github.com/fengkx/beancount-lsp/commit/d47121d))
 - fix(lsp-client): compress icon to meet the marketplace size limit ([ef8063a](https://github.com/fengkx/beancount-lsp/commit/ef8063a))
 
