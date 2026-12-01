@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.0.192
+
+- chore(lsp-client): bump version to 0.0.192 ([d47121d](https://github.com/fengkx/beancount-lsp/commit/d47121d))
+- fix(lsp-client): compress icon to meet the marketplace size limit ([ef8063a](https://github.com/fengkx/beancount-lsp/commit/ef8063a))
+
 ## v0.0.190
 
 - chore(lsp-client): bump version to 0.0.190 ([3a573da](https://github.com/fengkx/beancount-lsp/commit/3a573da))
