@@ -2,7 +2,10 @@ import { Logger } from '@bean-lsp/shared';
 import type { BeancountRuntimeStatusParams } from '@bean-lsp/shared';
 import { $, execa } from 'execa';
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
-import { basename, isAbsolute, normalize, resolve } from 'path';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, isAbsolute, join, normalize, resolve } from 'path';
 import {
 	CancellationToken,
 	CancellationTokenSource,
@@ -36,6 +39,39 @@ import { ShadowWorkspace } from './shadow-workspace';
 
 // eslint-disable-next-line import-x/no-relative-packages
 import beanCheckPythonCode from './beancheck.py';
+
+const BEANCHECK_SCRIPT_HASH = createHash('sha256')
+	.update(beanCheckPythonCode)
+	.digest('hex')
+	.slice(0, 16);
+
+const BEANCHECK_BOOTSTRAP_CODE =
+	'import runpy, sys; path = sys.argv.pop(1); runpy.run_path(path, run_name="__main__")';
+
+function ensureBeancheckScriptPath(): string {
+	const uidSuffix = typeof process.getuid === 'function' ? `-${process.getuid()}` : '';
+	const scriptDir = join(tmpdir(), `beancount-lsp-scripts${uidSuffix}`);
+	const scriptPath = join(scriptDir, `beancheck-${BEANCHECK_SCRIPT_HASH}.py`);
+	if (existsSync(scriptPath)) {
+		return scriptPath;
+	}
+	mkdirSync(scriptDir, { recursive: true, mode: 0o700 });
+	const tmpPath = `${scriptPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+	writeFileSync(tmpPath, beanCheckPythonCode, { encoding: 'utf8', mode: 0o600 });
+	try {
+		renameSync(tmpPath, scriptPath);
+	} catch (error) {
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// ignore cleanup error
+		}
+		if (!existsSync(scriptPath)) {
+			throw error;
+		}
+	}
+	return scriptPath;
+}
 
 interface AccountDetails {
 	open: string;
@@ -197,9 +233,13 @@ export class BeancheckRpcClient {
 	}
 
 	private async startProcess(): Promise<void> {
+		// Materialize beancheck.py to a content-hashed temp file instead of passing
+		// the full source via `-c`, which exceeds Linux's 128 KiB MAX_ARG_STRLEN
+		// (E2BIG) and Windows's 32 KiB command-line limit.
+		const scriptPath = ensureBeancheckScriptPath();
 		const child = spawn(
 			this.python3Path,
-			['-u', '-c', beanCheckPythonCode, '--rpc-stdio'],
+			['-u', '-c', BEANCHECK_BOOTSTRAP_CODE, scriptPath, '--rpc-stdio'],
 			{ stdio: ['pipe', 'pipe', 'pipe'], cwd: this.workspaceRoot },
 		);
 		this.process = child;
