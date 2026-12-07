@@ -720,12 +720,30 @@ def _extract_commodity_occurrences(entries):
     return occurrences
 
 
+class _PluginFallbackError(Exception):
+    """Raised when an incrementally emulated plugin fails so we fall back to stock loader."""
+
+
+def _call_split_income(si_mod, entries, options_map, config):
+    try:
+        return si_mod.split_income(entries, options_map, config)
+    except Exception as exc:
+        if isinstance(exc, SystemExit):
+            raise
+        raise _PluginFallbackError() from exc
+
+
 def _eval_check_commodity(all_occurrences, commodity_set, config_str):
     from beancount.plugins import check_commodity as cc_mod
 
     errors = []
     if config_str:
-        config_obj = eval(config_str, {}, {})
+        try:
+            config_obj = eval(config_str, {}, {})
+        except Exception as exc:
+            if isinstance(exc, SystemExit):
+                raise
+            raise _PluginFallbackError() from exc
         if not isinstance(config_obj, dict):
             errors.append(
                 cc_mod.ConfigError(
@@ -739,20 +757,25 @@ def _eval_check_commodity(all_occurrences, commodity_set, config_str):
         config_obj = {}
 
     ignore_map = {}
-    for key, value in config_obj.items():
-        kv = []
-        for pattern in key, value:
-            try:
-                kv.append(re.compile(pattern).match)
-            except re.error:
-                meta = data.new_metadata("<check_commodity>", 0)
-                errors.append(
-                    cc_mod.CheckCommodityError(
-                        meta, "Invalid regexp: '{}' for {}".format(value, key), None
+    try:
+        for key, value in config_obj.items():
+            kv = []
+            for pattern in key, value:
+                try:
+                    kv.append(re.compile(pattern).match)
+                except re.error:
+                    meta = data.new_metadata("<check_commodity>", 0)
+                    errors.append(
+                        cc_mod.CheckCommodityError(
+                            meta, "Invalid regexp: '{}' for {}".format(value, key), None
+                        )
                     )
-                )
-        if len(kv) == 2:
-            ignore_map[kv[0]] = kv[1]
+            if len(kv) == 2:
+                ignore_map[kv[0]] = kv[1]
+    except Exception as exc:
+        if isinstance(exc, SystemExit):
+            raise
+        raise _PluginFallbackError() from exc
 
     issued = set()
     ignored = set()
@@ -2006,7 +2029,9 @@ class IncrementalLedgerEngine:
             return False, None, False
         if prev.options_map and prev.options_map.get("documents"):
             return False, None, False
-        if prev.file_order and file_order and prev.file_order[0] != file_order[0]:
+        # Preserve exact include order: entries with identical (date, type, lineno)
+        # across files depend on stable-sort load order (e.g. FIFO lot booking).
+        if prev.file_order != file_order:
             return False, None, False
 
         prev_records = prev.file_records
@@ -2289,7 +2314,7 @@ class IncrementalLedgerEngine:
                     while c_idx < num_cps and entry.date >= cp_dates[c_idx]:
                         sub = entries[chunk_start:i]
                         if sub:
-                            sub_out, sub_errs = si_mod.split_income(
+                            sub_out, sub_errs = _call_split_income(si_mod, 
                                 sub, options_map, plugin_config or ""
                             )
                             filtered = []
@@ -2314,7 +2339,7 @@ class IncrementalLedgerEngine:
                         c_idx += 1
                 tail_sub = entries[chunk_start:]
                 if tail_sub:
-                    sub_out, sub_errs = si_mod.split_income(
+                    sub_out, sub_errs = _call_split_income(si_mod, 
                         tail_sub, options_map, plugin_config or ""
                     )
                     filtered = []
@@ -3212,7 +3237,7 @@ class IncrementalLedgerEngine:
                 si_errors = list(st["errors"])
                 if suffix_entries:
                     si_mod = importlib.import_module(plugin_name)
-                    sub_out, sub_errs = si_mod.split_income(
+                    sub_out, sub_errs = _call_split_income(si_mod, 
                         suffix_entries, options_map, plugin_config or ""
                     )
                     filtered = []
@@ -3619,7 +3644,7 @@ class IncrementalLedgerEngine:
                     while c_idx < num_cps and entry.date >= suffix_cp_dates[c_idx]:
                         sub = suffix_entries[chunk_start:i]
                         if sub:
-                            sub_out, sub_errs = si_mod.split_income(
+                            sub_out, sub_errs = _call_split_income(si_mod, 
                                 sub, options_map, plugin_config or ""
                             )
                             filtered = []
@@ -3646,7 +3671,7 @@ class IncrementalLedgerEngine:
                         c_idx += 1
                 tail_sub = suffix_entries[chunk_start:]
                 if tail_sub:
-                    sub_out, sub_errs = si_mod.split_income(
+                    sub_out, sub_errs = _call_split_income(si_mod, 
                         tail_sub, options_map, plugin_config or ""
                     )
                     filtered = []
@@ -4424,31 +4449,36 @@ class IncrementalLedgerEngine:
             prev, file_order, file_records
         )
         state = None
-        if can_inc:
-            if price_only:
-                state = self._resume_price_or_comment_only(
-                    prev, file, file_order, file_records, load_errors
-                )
-            else:
-                cp_idx, cp = self._select_safe_checkpoint(
-                    prev, dirty_date, file_order, file_records
-                )
-                if cp is not None:
-                    state = self._resume_from_checkpoint(
-                        prev,
-                        cp_idx,
-                        cp,
-                        dirty_date,
-                        file,
-                        file_order,
-                        file_records,
-                        load_errors,
+        try:
+            if can_inc:
+                if price_only:
+                    state = self._resume_price_or_comment_only(
+                        prev, file, file_order, file_records, load_errors
                     )
+                else:
+                    cp_idx, cp = self._select_safe_checkpoint(
+                        prev, dirty_date, file_order, file_records
+                    )
+                    if cp is not None:
+                        state = self._resume_from_checkpoint(
+                            prev,
+                            cp_idx,
+                            cp,
+                            dirty_date,
+                            file,
+                            file_order,
+                            file_records,
+                            load_errors,
+                        )
 
-        if state is None:
-            state = self._build_full(file, file_order, file_records, load_errors)
             if state is None:
-                return None
+                state = self._build_full(file, file_order, file_records, load_errors)
+                if state is None:
+                    self._state = None
+                    return None
+        except _PluginFallbackError:
+            self._state = None
+            return None
 
         if mode == "diagnostics":
             return state.diag_output_cache
@@ -4476,30 +4506,37 @@ class IncrementalLedgerEngine:
                 prev, file_order, file_records
             )
             state = None
-            if can_inc:
-                if price_only:
-                    state = self._resume_price_or_comment_only(
-                        prev, entry_file, file_order, file_records, load_errors
-                    )
-                else:
-                    cp_idx, cp = self._select_safe_checkpoint(
-                        prev, dirty_date, file_order, file_records
-                    )
-                    if cp is not None:
-                        state = self._resume_from_checkpoint(
-                            prev,
-                            cp_idx,
-                            cp,
-                            dirty_date,
-                            entry_file,
-                            file_order,
-                            file_records,
-                            load_errors,
+            try:
+                if can_inc:
+                    if price_only:
+                        state = self._resume_price_or_comment_only(
+                            prev, entry_file, file_order, file_records, load_errors
                         )
-            if state is None:
-                state = self._build_full(entry_file, file_order, file_records, load_errors)
+                    else:
+                        cp_idx, cp = self._select_safe_checkpoint(
+                            prev, dirty_date, file_order, file_records
+                        )
+                        if cp is not None:
+                            state = self._resume_from_checkpoint(
+                                prev,
+                                cp_idx,
+                                cp,
+                                dirty_date,
+                                entry_file,
+                                file_order,
+                                file_records,
+                                load_errors,
+                            )
                 if state is None:
-                    return None, False
+                    state = self._build_full(
+                        entry_file, file_order, file_records, load_errors
+                    )
+                    if state is None:
+                        self._state = None
+                        return None, False
+            except _PluginFallbackError:
+                self._state = None
+                return None, False
         else:
             state = prev
 

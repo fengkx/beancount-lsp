@@ -453,6 +453,56 @@ results["p3_before_create"] = p3_before == stock_errors(str(p3_main)) and any("F
 p3_pdf.write_bytes(b"%PDF-1.4")
 results["p3_after_create"] = inc_errors(str(p3_main)) == stock_errors(str(p3_main)) == []
 
+# 4. Swapping include order changes FIFO booking for same-date same-lineno entries
+p4_dir = Path(root_dir) / "p4"
+p4_dir.mkdir()
+p4_main = p4_dir / "main.bean"
+p4_a = p4_dir / "a.bean"
+p4_b = p4_dir / "b.bean"
+p4_filler = p4_dir / "filler.bean"
+p4_a.write_text('2020-01-02 * "buy 10"\\n  Assets:Stock  1 AAPL {10.00 USD}\\n  Assets:Cash  -10.00 USD\\n', encoding="utf-8")
+p4_b.write_text('2020-01-02 * "buy 20"\\n  Assets:Stock  1 AAPL {20.00 USD}\\n  Assets:Cash  -20.00 USD\\n', encoding="utf-8")
+p4_filler.write_text(
+    "".join(
+        f'{datetime.date(2020, 1, 3) + datetime.timedelta(days=i)} * "f{i}"\\n  Expenses:Food  1.00 USD\\n  Assets:Cash  -1.00 USD\\n'
+        for i in range(260)
+    ) + '2021-01-01 * "sell fifo"\\n  Assets:Stock  -1 AAPL {}\\n  Assets:Cash  10.00 USD\\n',
+    encoding="utf-8",
+)
+p4_header = (
+    'option "operating_currency" "USD"\\n'
+    'option "booking_method" "FIFO"\\n'
+    '2020-01-01 open Assets:Cash USD\\n'
+    '2020-01-01 open Assets:Stock AAPL\\n'
+    '2020-01-01 open Expenses:Food USD\\n'
+)
+p4_main.write_text(p4_header + 'include "a.bean"\\ninclude "b.bean"\\ninclude "filler.bean"\\n', encoding="utf-8")
+ns["clear_incremental_parse_cache"]()
+results["p4_ab_order_ok"] = inc_errors(str(p4_main)) == stock_errors(str(p4_main)) == []
+
+p4_main.write_text(p4_header + 'include "b.bean"\\ninclude "a.bean"\\ninclude "filler.bean"\\n', encoding="utf-8")
+ns["invalidate_incremental_parse_cache"]([str(p4_main)])
+p4_ba_got = inc_errors(str(p4_main))
+p4_ba_exp = stock_errors(str(p4_main))
+results["p4_ba_order_match"] = p4_ba_got == p4_ba_exp and len(p4_ba_got) == 1
+
+# 5. Malformed check_commodity plugin config must fall back to stock loader error rather than crashing
+p5_dir = Path(root_dir) / "p5"
+p5_dir.mkdir()
+p5_main = p5_dir / "main.bean"
+p5_main.write_text(
+    'plugin "beancount.plugins.check_commodity" "{"\\n'
+    '2020-01-01 open Assets:Cash USD\\n',
+    encoding="utf-8",
+)
+ns["clear_incremental_parse_cache"]()
+p5_got = inc_errors(str(p5_main))
+p5_exp = stock_errors(str(p5_main))
+results["p5_bad_plugin_config_match"] = (
+    len(p5_got) == len(p5_exp) == 1
+    and 'Error applying plugin "beancount.plugins.check_commodity"' in p5_got[0]
+)
+
 print(json.dumps(results))
 `;
 
@@ -475,6 +525,9 @@ print(json.dumps(results))
 				p2_after_delete_doc: true,
 				p3_before_create: true,
 				p3_after_create: true,
+				p4_ab_order_ok: true,
+				p4_ba_order_match: true,
+				p5_bad_plugin_config_match: true,
 			});
 		} finally {
 			await rm(rootPath, { recursive: true, force: true });
