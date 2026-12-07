@@ -37,6 +37,7 @@ from collections import defaultdict
 import copy
 import datetime
 from decimal import Decimal
+import gc
 import glob
 import importlib
 import inspect
@@ -63,6 +64,7 @@ from beancount.core.data import (
     Note,
     Open,
     Pad,
+    Posting,
     Price,
     Transaction,
 )
@@ -100,14 +102,11 @@ _PLUGINS_POST = (
 )
 _RENAMED_MODULES = getattr(loader, "RENAMED_MODULES", {})
 _ALLOW_AFTER_CLOSE = getattr(validation_ops, "ALLOW_AFTER_CLOSE", (Document, Note))
-_INCREMENTAL_SUPPORTED_PLUGINS = frozenset(
+_BUILTIN_OPS_PLUGINS = frozenset(
     {
         "beancount.ops.documents",
         "beancount.ops.pad",
         "beancount.ops.balance",
-        "beancount.plugins.check_commodity",
-        "fava_plugins.split_income",
-        "fengkx_beancount_plugins.check_non_negative",
     }
 )
 
@@ -271,13 +270,21 @@ def _file_stat_sig(filename):
 
 
 def _clone_parsed_entry(entry):
-    if isinstance(entry, Transaction):
+    t = type(entry)
+    if t is Transaction:
         meta = entry.meta
         new_meta = meta.copy() if isinstance(meta, dict) else meta
         postings = entry.postings
         if postings:
             new_postings = [
-                p._replace(meta=p.meta.copy() if isinstance(p.meta, dict) else p.meta)
+                Posting(
+                    p.account,
+                    p.units,
+                    p.cost,
+                    p.price,
+                    p.flag,
+                    p.meta.copy() if isinstance(p.meta, dict) else p.meta,
+                )
                 for p in postings
             ]
         else:
@@ -292,7 +299,7 @@ def _clone_parsed_entry(entry):
             entry.links,
             new_postings,
         )
-    if isinstance(entry, Price):
+    if t is Price:
         meta = entry.meta
         return Price(
             meta.copy() if isinstance(meta, dict) else meta,
@@ -697,215 +704,140 @@ def _get_effective_plugins(options_map):
     return resolved
 
 
-def _extract_commodity_occurrences(entries):
-    occurrences = set()
-    for entry in entries:
-        if isinstance(entry, Open):
-            if entry.currencies:
-                for currency in entry.currencies:
-                    occurrences.add((entry.account, currency))
-        elif isinstance(entry, Transaction):
-            for posting in entry.postings:
-                units = posting.units
-                if units is not None:
-                    occurrences.add((posting.account, units.currency))
-                cost = posting.cost
-                if cost:
-                    occurrences.add((posting.account, cost.currency))
-                price = posting.price
-                if price:
-                    occurrences.add((posting.account, price.currency))
-        elif isinstance(entry, Balance):
-            occurrences.add((entry.account, entry.amount.currency))
-    return occurrences
+def _split_plugin_pipeline(plugins, options_map):
+    """Classify the effective plugin list into builtin_only, two_stage, or fallback.
+
+    Returns:
+      ("builtin_only", has_pre_docs, (), post_ops)
+      ("two_stage", has_pre_docs, middle_plugins, post_ops)
+      ("fallback", False, (), ())
+    """
+    if options_map.get("documents"):
+        return "fallback", False, (), ()
+
+    # Split leading documents op, middle arbitrary user/auto plugins, and trailing pad/balance ops.
+    idx = 0
+    n = len(plugins)
+    has_pre_docs = False
+    while idx < n and plugins[idx][0] == "beancount.ops.documents":
+        has_pre_docs = True
+        idx += 1
+
+    post_start = n
+    while post_start > idx and plugins[post_start - 1][0] in (
+        "beancount.ops.pad",
+        "beancount.ops.balance",
+    ):
+        post_start -= 1
+
+    middle = tuple(plugins[idx:post_start])
+    post_ops = tuple(plugins[post_start:])
+
+    # If a builtin op appears inside `middle` (e.g. raw mode with pad before a user plugin),
+    # fall back to stock run_transformations to preserve exact ordering.
+    for name, _ in middle:
+        if name in _BUILTIN_OPS_PLUGINS:
+            return "fallback", False, (), ()
+
+    if not middle:
+        return "builtin_only", has_pre_docs, (), post_ops
+    return "two_stage", has_pre_docs, middle, post_ops
 
 
-class _PluginFallbackError(Exception):
-    """Raised when an incrementally emulated plugin fails so we fall back to stock loader."""
-
-
-def _call_split_income(si_mod, entries, options_map, config):
-    try:
-        return si_mod.split_income(entries, options_map, config)
-    except Exception as exc:
-        if isinstance(exc, SystemExit):
-            raise
-        raise _PluginFallbackError() from exc
-
-
-def _eval_check_commodity(all_occurrences, commodity_set, config_str):
-    from beancount.plugins import check_commodity as cc_mod
-
+def _run_user_plugins_native(entries, options_map, middle_plugins):
+    """Execute arbitrary user/auto plugins with exact stock loader.run_transformations semantics."""
     errors = []
-    if config_str:
-        try:
-            config_obj = eval(config_str, {}, {})
-        except Exception as exc:
-            if isinstance(exc, SystemExit):
-                raise
-            raise _PluginFallbackError() from exc
-        if not isinstance(config_obj, dict):
-            errors.append(
-                cc_mod.ConfigError(
-                    data.new_metadata("<commodity_attr>", 0),
-                    "Invalid configuration for check_commodity plugin; skipping.",
-                    None,
-                )
-            )
-            return errors
-    else:
-        config_obj = {}
-
-    ignore_map = {}
+    saved_pythonpath = list(sys.path)
     try:
-        for key, value in config_obj.items():
-            kv = []
-            for pattern in key, value:
+        if "pythonpath" in options_map:
+            sys.path[0:0] = options_map["pythonpath"]
+
+        for plugin_name, plugin_config in middle_plugins:
+            try:
+                module = importlib.import_module(plugin_name)
+                if not hasattr(module, "__plugins__"):
+                    continue
+            except ImportError:
+                formatted_traceback = traceback.format_exc().replace("\n", "\n  ")
+                errors.append(
+                    loader.LoadError(
+                        data.new_metadata("<load>", 0),
+                        'Error importing "{}": {}'.format(
+                            plugin_name, formatted_traceback
+                        ),
+                    )
+                )
+                continue
+
+            for function_name in module.__plugins__:
+                if isinstance(function_name, str):
+                    callback = getattr(module, function_name)
+                else:
+                    callback = function_name
+                args = () if plugin_config is None else (plugin_config,)
                 try:
-                    kv.append(re.compile(pattern).match)
-                except re.error:
-                    meta = data.new_metadata("<check_commodity>", 0)
+                    entries, plugin_errors = callback(entries, options_map, *args)
+                    errors.extend(plugin_errors)
+                except Exception as exc:
+                    if isinstance(exc, SystemExit):
+                        raise
+                    formatted_traceback = traceback.format_exc().replace("\n", "\n  ")
                     errors.append(
-                        cc_mod.CheckCommodityError(
-                            meta, "Invalid regexp: '{}' for {}".format(value, key), None
+                        loader.LoadError(
+                            data.new_metadata("<load>", 0),
+                            'Error applying plugin "{}": {}'.format(
+                                plugin_name, formatted_traceback
+                            ),
                         )
                     )
-            if len(kv) == 2:
-                ignore_map[kv[0]] = kv[1]
-    except Exception as exc:
-        if isinstance(exc, SystemExit):
-            raise
-        raise _PluginFallbackError() from exc
-
-    issued = set()
-    ignored = set()
-    anonymous = set()
-    for context, currency in sorted(all_occurrences):
-        if context in cc_mod.ANONYMOUS:
-            anonymous.add((context, currency))
-            continue
-        if currency in commodity_set or currency in issued:
-            continue
-        if any(
-            (context_re(context) and currency_re(currency))
-            for context_re, currency_re in ignore_map.items()
-        ):
-            ignored.add(currency)
-            continue
-        meta = data.new_metadata("<check_commodity>", 0)
-        errors.append(
-            cc_mod.CheckCommodityError(
-                meta,
-                "Missing Commodity directive for '{}' in '{}'".format(currency, context),
-                None,
-            )
-        )
-        issued.add(currency)
-
-    for context, currency in sorted(anonymous):
-        if currency in commodity_set or currency in issued or currency in ignored:
-            continue
-        meta = data.new_metadata("<check_commodity>", 0)
-        errors.append(
-            cc_mod.CheckCommodityError(
-                meta,
-                "Missing Commodity directive for '{}' in '{}'".format(currency, context),
-                None,
-            )
-        )
-
-    return errors
-
-
-def _parse_non_negative_date(val):
-    if isinstance(val, datetime.date):
-        return val
-    if isinstance(val, str):
-        try:
-            return datetime.date.fromisoformat(val.strip())
-        except ValueError:
-            return None
-    return None
-
-
-def _collect_monitored_non_negative(entries):
-    """Mirror fengkx_beancount_plugins.check_non_negative monitored collection."""
-    monitored = {}
-    invalid_errors = []
-    for entry in entries:
-        if not isinstance(entry, Open):
-            continue
-        val = entry.meta.get("non_negative_from") if entry.meta else None
-        if val is None:
-            continue
-        parsed_date = _parse_non_negative_date(val)
-        if parsed_date is None:
-            invalid_errors.append(
-                loader.LoadError(
-                    entry.meta,
-                    f"Invalid non_negative_from value for {entry.account}: {val!r} "
-                    "(use YYYY-MM-DD)",
-                    entry,
-                )
-            )
-            continue
-        monitored[entry.account] = parsed_date
-    return monitored, invalid_errors
-
-
-def _run_check_non_negative_chunk(entries, monitored, balances):
-    """Exact chronological check_non_negative step using touched-account pruning."""
-    if not monitored:
-        return []
-    errors = []
-    for entry in entries:
-        if not isinstance(entry, Transaction):
-            continue
-        touched = None
-        for posting in entry.postings:
-            if posting.units is None:
-                continue
-            acct = posting.account
-            if acct in monitored:
-                if touched is None:
-                    touched = {}
-                if acct not in touched:
-                    from_date = monitored[acct]
-                    if entry.date >= from_date:
-                        inv = balances.get(acct)
-                        was_neg = (
-                            any(pos.units.number < 0 for pos in inv)
-                            if inv is not None
-                            else False
-                        )
-                    else:
-                        was_neg = False
-                    touched[acct] = (from_date, was_neg)
-                try:
-                    balances[acct].add_position(posting)
-                except Exception:
                     continue
-        if touched is not None:
-            for acct, (from_date, was_neg) in touched.items():
-                if entry.date < from_date or was_neg:
-                    continue
-                inv = balances.get(acct)
-                if inv is None:
-                    continue
-                for pos in inv:
-                    if pos.units.number < 0:
-                        errors.append(
-                            loader.LoadError(
-                                entry.meta,
-                                f"Account {acct} must not have negative balance from {from_date}: "
-                                f"running balance after transaction on {entry.date} "
-                                f"was {pos.units.number} "
-                                f"{pos.units.currency}",
-                                entry,
-                            )
-                        )
-                        break
-    return errors
+
+            entries.sort(key=data.entry_sortkey)
+    finally:
+        sys.path[:] = saved_pythonpath
+
+    return entries, errors
+
+
+def _diff_entry_lists_exact(old_entries, new_entries):
+    """Compare two sorted entry lists preserving Decimal precision.
+
+    Returns (changed, structural_changed, dirty_date).
+    """
+    lo = 0
+    old_len = len(old_entries)
+    new_len = len(new_entries)
+    min_len = min(old_len, new_len)
+    while lo < min_len and _entry_equal_exact(old_entries[lo], new_entries[lo]):
+        lo += 1
+    if lo == old_len and lo == new_len:
+        return False, False, None
+
+    hi_old = old_len - 1
+    hi_new = new_len - 1
+    while (
+        hi_old >= lo
+        and hi_new >= lo
+        and _entry_equal_exact(old_entries[hi_old], new_entries[hi_new])
+    ):
+        hi_old -= 1
+        hi_new -= 1
+
+    dirty_date = None
+    for idx in range(lo, hi_old + 1):
+        e = old_entries[idx]
+        if isinstance(e, _STRUCTURAL_TYPES):
+            return True, True, None
+        if dirty_date is None or e.date < dirty_date:
+            dirty_date = e.date
+    for idx in range(lo, hi_new + 1):
+        e = new_entries[idx]
+        if isinstance(e, _STRUCTURAL_TYPES):
+            return True, True, None
+        if dirty_date is None or e.date < dirty_date:
+            dirty_date = e.date
+
+    return True, False, dirty_date
 
 
 def _build_children_map(account_names):
@@ -1632,13 +1564,24 @@ def _format_pad_output(pad_amounts):
     return pad_output
 
 
-class _Checkpoint:
-    """Exact chronological snapshot right before boundary `date` (all prefix entries < date)."""
+class _BookingCheckpoint:
+    """Chronological snapshot of booking state right before boundary `date`."""
+
+    __slots__ = ("date", "booking_balances", "booking_errors", "prefix_count")
+
+    def __init__(self, date, booking_balances, booking_errors, prefix_count):
+        self.date = date
+        self.booking_balances = booking_balances
+        self.booking_errors = booking_errors
+        self.prefix_count = prefix_count
+
+
+class _PostCheckpoint:
+    """Chronological snapshot of post-plugin ops (pad/balance/validation/balances) before `date`."""
 
     __slots__ = (
         "date",
-        "booking_balances",
-        "booking_errors",
+        "post_input_prefix_count",
         "stage_states",
         "final_balances",
         "own_cost_by_account",
@@ -1661,8 +1604,7 @@ class _Checkpoint:
     def __init__(
         self,
         date,
-        booking_balances,
-        booking_errors,
+        post_input_prefix_count,
         stage_states,
         final_balances,
         own_cost_by_account,
@@ -1682,8 +1624,7 @@ class _Checkpoint:
         final_prefix_entries_count,
     ):
         self.date = date
-        self.booking_balances = booking_balances
-        self.booking_errors = booking_errors
+        self.post_input_prefix_count = post_input_prefix_count
         self.stage_states = stage_states
         self.final_balances = final_balances
         self.own_cost_by_account = own_cost_by_account
@@ -1701,6 +1642,55 @@ class _Checkpoint:
         self.pad_entries_lookup = pad_entries_lookup
         self.unfulfilled_pads = unfulfilled_pads
         self.final_prefix_entries_count = final_prefix_entries_count
+
+
+class _PostResult:
+    """Complete result & checkpoint set produced by Stage 3 (pad/balance/validation/balances)."""
+
+    __slots__ = (
+        "final_entries",
+        "post_op_errors",
+        "validation_errors",
+        "static_validation_errors",
+        "open_close_map",
+        "open_currencies_map",
+        "children_map",
+        "all_known_accounts",
+        "non_price_straddling_pads",
+        "checkpoints",
+        "checkpoint_dates",
+        "accounts",
+        "pad_output",
+        "flags",
+        "commodities",
+        "tags",
+        "links",
+        "payees",
+        "narrations",
+        "post_options_fingerprint",
+    )
+
+    def __init__(self):
+        self.final_entries = []
+        self.post_op_errors = []
+        self.validation_errors = []
+        self.static_validation_errors = []
+        self.open_close_map = {}
+        self.open_currencies_map = {}
+        self.children_map = {}
+        self.all_known_accounts = frozenset()
+        self.non_price_straddling_pads = ()
+        self.checkpoints = []
+        self.checkpoint_dates = []
+        self.accounts = {}
+        self.pad_output = {}
+        self.flags = []
+        self.commodities = set()
+        self.tags = set()
+        self.links = set()
+        self.payees = set()
+        self.narrations = set()
+        self.post_options_fingerprint = None
 
 
 def _decimal_equal_exact(a, b):
@@ -1833,14 +1823,19 @@ class _LedgerState:
         "load_errors",
         "options_map",
         "plugins",
+        "pipeline_mode",
+        "has_pre_docs",
+        "middle_plugins",
+        "post_ops",
         "all_plugins_incremental",
         "booking_methods",
-        "declared_commodities",
-        "open_close_map",
-        "open_currencies_map",
-        "children_map",
-        "all_known_accounts",
-        "static_validation_errors",
+        "booked_non_price",
+        "booking_errors",
+        "booking_checkpoints",
+        "booking_checkpoint_dates",
+        "sorted_price_entries",
+        "post_input_non_price",
+        "post_result",
         "document_entries",
         "document_exists_snapshot",
         "booking_errors_count",
@@ -1849,7 +1844,6 @@ class _LedgerState:
         "final_entries",
         "final_errors",
         "final_options",
-        "non_price_straddling_pads",
         "full_output_cache",
         "diag_output_cache",
         "txn_index",
@@ -1863,14 +1857,19 @@ class _LedgerState:
         self.load_errors = []
         self.options_map = None
         self.plugins = ()
+        self.pipeline_mode = "fallback"
+        self.has_pre_docs = False
+        self.middle_plugins = ()
+        self.post_ops = ()
         self.all_plugins_incremental = False
         self.booking_methods = None
-        self.declared_commodities = frozenset()
-        self.open_close_map = {}
-        self.open_currencies_map = {}
-        self.children_map = {}
-        self.all_known_accounts = frozenset()
-        self.static_validation_errors = []
+        self.booked_non_price = []
+        self.booking_errors = []
+        self.booking_checkpoints = []
+        self.booking_checkpoint_dates = []
+        self.sorted_price_entries = []
+        self.post_input_non_price = []
+        self.post_result = None
         self.document_entries = ()
         self.document_exists_snapshot = ()
         self.booking_errors_count = 0
@@ -1879,7 +1878,6 @@ class _LedgerState:
         self.final_entries = []
         self.final_errors = []
         self.final_options = None
-        self.non_price_straddling_pads = ()
         self.full_output_cache = {}  # payee_narration bool -> output dict
         self.diag_output_cache = None
         self.txn_index = None
@@ -2004,9 +2002,9 @@ class IncrementalLedgerEngine:
     def _can_reuse_identical(self, prev, entry_file, file_order, file_versions, load_errors):
         if prev is None or prev.entry_file != entry_file:
             return False
-        # Do not reuse final cached outputs for ledgers with external-state
-        # plugins (unknown custom plugins or configured `documents` directories).
-        if not prev.all_plugins_incremental:
+        # Only reuse final cached outputs when there are no arbitrary user plugins
+        # and no configured `documents` directories (external-state plugins must run).
+        if prev.pipeline_mode != "builtin_only":
             return False
         if prev.file_order != file_order or prev.file_versions != file_versions:
             return False
@@ -2025,7 +2023,9 @@ class IncrementalLedgerEngine:
 
     def _compute_file_diff(self, prev, file_order, file_records):
         """Compare previous and current file records; return (can_incremental, dirty_date, price_only)."""
-        if prev is None or not prev.all_plugins_incremental or not prev.checkpoints:
+        if prev is None or prev.pipeline_mode not in ("builtin_only", "two_stage"):
+            return False, None, False
+        if prev.pipeline_mode == "builtin_only" and not prev.checkpoints:
             return False, None, False
         if prev.options_map and prev.options_map.get("documents"):
             return False, None, False
@@ -2038,27 +2038,11 @@ class IncrementalLedgerEngine:
         changed_files = set()
         for fn in file_order:
             rec = file_records[fn]
-            prev_rec = prev_records.get(fn)
-            if prev_rec is None:
-                # Newly included file: check if it changes options or structural directives.
-                if rec.options_fingerprint != _compute_options_fingerprint(
-                    options_mod.OPTIONS_DEFAULTS
-                ):
-                    return False, None, False
-                changed_files.add(fn)
-            elif prev_rec.version != rec.version:
+            prev_rec = prev_records[fn]
+            if prev_rec.version != rec.version:
                 if prev_rec.options_fingerprint != rec.options_fingerprint:
                     return False, None, False
                 changed_files.add(fn)
-
-        removed_files = set(prev_records.keys()) - set(file_records.keys())
-        for fn in removed_files:
-            prev_rec = prev_records[fn]
-            if prev_rec.options_fingerprint != _compute_options_fingerprint(
-                options_mod.OPTIONS_DEFAULTS
-            ):
-                return False, None, False
-            changed_files.add(fn)
 
         if not changed_files:
             return True, None, True
@@ -2066,12 +2050,8 @@ class IncrementalLedgerEngine:
         dirty_date = None
         any_non_price_changed = False
         for fn in changed_files:
-            old_entries = (
-                prev_records[fn].non_price_entries if fn in prev_records else ()
-            )
-            new_entries = (
-                file_records[fn].non_price_entries if fn in file_records else ()
-            )
+            old_entries = prev_records[fn].non_price_entries
+            new_entries = file_records[fn].non_price_entries
             # Trim matching prefix and suffix using Decimal-precision-aware comparison
             # (since Decimal('1.0') == Decimal('1.00') in Python, but Beancount derives
             # balancing tolerances from the Decimal exponent).
@@ -2143,65 +2123,33 @@ class IncrementalLedgerEngine:
                 errors.extend(errs)
         return errors
 
-    def _gather_all_price_occurrences(self, file_order, file_records):
-        occ = set()
+    def _gather_sorted_prices(self, file_order, file_records):
+        prices = []
         for fn in file_order:
-            for cur in file_records[fn].price_currencies:
-                occ.add((_PRICE_CONTEXT, cur))
-        return occ
+            pe = file_records[fn].price_entries
+            if pe:
+                prices.extend(pe)
+        prices.sort(key=data.entry_sortkey)
+        return prices
 
-    def _build_full(self, entry_file, file_order, file_records, load_errors):
-        options_map = self._aggregate_options(file_order, file_records)
-        plugins = tuple(_get_effective_plugins(options_map))
-
-        # Verify plugins are importable; if any fails to import or is not in our
-        # incremental set, check whether we need full fallback.
-        all_incremental = not bool(options_map.get("documents"))
-        imported_plugins = {}
-        for plugin_name, _ in plugins:
-            if plugin_name not in _INCREMENTAL_SUPPORTED_PLUGINS:
-                all_incremental = False
-            if plugin_name not in imported_plugins:
-                try:
-                    mod = importlib.import_module(plugin_name)
-                    imported_plugins[plugin_name] = mod
-                except ImportError:
-                    # Fall back to stock loader.load_file for exact ImportError handling.
-                    return None
-
-        if not all_incremental:
-            return self._build_with_unknown_plugins(
-                entry_file, file_order, file_records, load_errors, options_map, plugins
-            )
-
-        parse_errors = self._gather_all_parse_errors(file_order, file_records, load_errors)
-
-        # Gather & clone non-Price entries only (skipping tens of thousands of Price entries!).
+    def _build_booking_full(self, file_order, file_records, options_map):
+        """Stage 1 full build: book all non-Price entries and capture booking checkpoints."""
         raw_non_price = []
         for fn in file_order:
             for e in file_records[fn].non_price_entries:
                 raw_non_price.append(_clone_parsed_entry(e))
         raw_non_price.sort(key=data.entry_sortkey)
 
-        # Booking methods from Open directives.
         booking_methods = defaultdict(lambda: options_map["booking_method"])
-        declared_commodities = set()
         for entry in raw_non_price:
             if isinstance(entry, Open) and entry.booking:
                 booking_methods[entry.account] = entry.booking
-            elif isinstance(entry, Commodity):
-                declared_commodities.add(entry.currency)
-        declared_commodities = frozenset(declared_commodities)
 
         cp_dates = self._select_checkpoint_dates(raw_non_price)
-        cp_date_set = set(cp_dates)
-
-        # Split raw_non_price into date-bounded chunks so we can snapshot booking balances
-        # cleanly at every checkpoint date in one pass!
+        num_cps = len(cp_dates)
         chunks = []
         chunk_start = 0
         cp_idx = 0
-        num_cps = len(cp_dates)
         for i, entry in enumerate(raw_non_price):
             while cp_idx < num_cps and entry.date >= cp_dates[cp_idx]:
                 chunks.append((cp_dates[cp_idx], raw_non_price[chunk_start:i]))
@@ -2209,11 +2157,10 @@ class IncrementalLedgerEngine:
                 cp_idx += 1
         chunks.append((None, raw_non_price[chunk_start:]))
 
-        # Step 1: Book chunks and capture booking checkpoints via zero-overhead COW!
         booking_snap = {}
         booked_entries = []
         booking_errors_all = []
-        cp_booking = {}  # cp_date -> (balances_snapshot, errors_copy)
+        booking_checkpoints = []
         for boundary_date, chunk in chunks:
             if chunk:
                 cow_book = _CowInventoryMap(booking_snap)
@@ -2231,231 +2178,162 @@ class IncrementalLedgerEngine:
                         if v is not None and not v.is_empty()
                     }
             if boundary_date is not None:
-                cp_booking[boundary_date] = (
-                    booking_snap,
-                    list(booking_errors_all),
+                booking_checkpoints.append(
+                    _BookingCheckpoint(
+                        date=boundary_date,
+                        booking_balances=booking_snap,
+                        booking_errors=list(booking_errors_all),
+                        prefix_count=len(booked_entries),
+                    )
                 )
 
-        # Step 2: Run plugins in exact order, capturing per-checkpoint stage states!
-        entries = booked_entries
-        all_plugin_errors = []
-        # cp_stage_states[cp_date][step_idx] = state dict
+        booking_cp_dates = [cp.date for cp in booking_checkpoints]
+        return (
+            booked_entries,
+            booking_errors_all,
+            booking_methods,
+            booking_checkpoints,
+            booking_cp_dates,
+        )
+
+    def _resume_booking(self, prev, dirty_date, file_order, file_records, options_map):
+        """Stage 1 incremental resume: re-book only non-Price suffix >= booking checkpoint."""
+        if not prev.booking_checkpoints:
+            return self._build_booking_full(file_order, file_records, options_map)
+
+        b_idx = bisect.bisect_right(prev.booking_checkpoint_dates, dirty_date) - 1
+        if b_idx < 0:
+            return self._build_booking_full(file_order, file_records, options_map)
+
+        bcp = prev.booking_checkpoints[b_idx]
+        bcp_date = bcp.date
+
+        suffix_raw = []
+        for fn in file_order:
+            rec = file_records[fn]
+            if rec.max_non_price_date is None or rec.max_non_price_date < bcp_date:
+                continue
+            for e in rec.non_price_entries:
+                if e.date >= bcp_date:
+                    suffix_raw.append(_clone_parsed_entry(e))
+        suffix_raw.sort(key=data.entry_sortkey)
+
+        prefix_booked = prev.booked_non_price[: bcp.prefix_count]
+        base_errors = list(bcp.booking_errors)
+
+        if len(suffix_raw) > 150:
+            suffix_cp_dates = []
+            tail_start = max(0, len(suffix_raw) - self._TAIL_WINDOW)
+            last_i = 0
+            for i in range(1, len(suffix_raw)):
+                if suffix_raw[i].date == suffix_raw[i - 1].date:
+                    continue
+                stride = (
+                    self._TAIL_CHECKPOINT_STRIDE
+                    if i >= tail_start
+                    else self._CHECKPOINT_STRIDE
+                )
+                if i - last_i >= stride:
+                    suffix_cp_dates.append(suffix_raw[i].date)
+                    last_i = i
+        else:
+            suffix_cp_dates = []
+
+        if not suffix_cp_dates:
+            cow_book = _CowInventoryMap(bcp.booking_balances)
+            suffix_booked, suffix_errs, _ = _book_chunk(
+                suffix_raw, options_map, prev.booking_methods, cow_book
+            )
+            booked_entries = prefix_booked + suffix_booked
+            booking_errors = base_errors + suffix_errs
+            kept_cps = prev.booking_checkpoints[: b_idx + 1]
+            kept_dates = prev.booking_checkpoint_dates[: b_idx + 1]
+            return (
+                booked_entries,
+                booking_errors,
+                prev.booking_methods,
+                kept_cps,
+                kept_dates,
+            )
+
+        num_cps = len(suffix_cp_dates)
+        chunks = []
+        chunk_start = 0
+        c_idx = 0
+        for i, e in enumerate(suffix_raw):
+            while c_idx < num_cps and e.date >= suffix_cp_dates[c_idx]:
+                chunks.append((suffix_cp_dates[c_idx], suffix_raw[chunk_start:i]))
+                chunk_start = i
+                c_idx += 1
+        chunks.append((None, suffix_raw[chunk_start:]))
+
+        booking_snap = bcp.booking_balances
+        suffix_booked = []
+        booking_errors = base_errors
+        new_cps = []
+        base_prefix_len = len(prefix_booked)
+        for boundary_date, chunk in chunks:
+            if chunk:
+                cow_book = _CowInventoryMap(booking_snap)
+                booked_chunk, chunk_errs, cow_book = _book_chunk(
+                    chunk, options_map, prev.booking_methods, cow_book
+                )
+                suffix_booked.extend(booked_chunk)
+                booking_errors.extend(chunk_errs)
+                if isinstance(cow_book, _CowInventoryMap):
+                    booking_snap = cow_book.commit_snapshot()
+                else:
+                    booking_snap = {
+                        k: v.__copy__()
+                        for k, v in cow_book.items()
+                        if v is not None and not v.is_empty()
+                    }
+            if boundary_date is not None:
+                new_cps.append(
+                    _BookingCheckpoint(
+                        date=boundary_date,
+                        booking_balances=booking_snap,
+                        booking_errors=list(booking_errors),
+                        prefix_count=base_prefix_len + len(suffix_booked),
+                    )
+                )
+
+        booked_entries = prefix_booked + suffix_booked
+        all_cps = prev.booking_checkpoints[: b_idx + 1] + new_cps
+        all_dates = [cp.date for cp in all_cps]
+        return (
+            booked_entries,
+            booking_errors,
+            prev.booking_methods,
+            all_cps,
+            all_dates,
+        )
+
+    def _build_post_full(self, post_input_non_price, options_map, post_ops):
+        """Stage 3 full build: run builtin pad/balance + validation + incremental balances."""
+        cp_dates = self._select_checkpoint_dates(post_input_non_price)
+        num_cps = len(cp_dates)
+
+        # Record prefix index in post_input_non_price for each checkpoint date.
+        post_input_prefix_counts = {}
+        c_idx = 0
+        for i, e in enumerate(post_input_non_price):
+            while c_idx < num_cps and e.date >= cp_dates[c_idx]:
+                post_input_prefix_counts[cp_dates[c_idx]] = i
+                c_idx += 1
+        while c_idx < num_cps:
+            post_input_prefix_counts[cp_dates[c_idx]] = len(post_input_non_price)
+            c_idx += 1
+
+        entries = post_input_non_price
+        post_op_errors = []
         cp_stage_states = {d: {} for d in cp_dates}
         straddling_pads_all = []
-        all_price_occurrences = self._gather_all_price_occurrences(file_order, file_records)
-
-        # Track per-checkpoint balances/errors from the last balance/pad stage.
         final_post_balances = None
         cp_final_balances = {d: None for d in cp_dates}
-        verified_doc_entries = ()
-        verified_doc_exists_snapshot = ()
 
-        for step_idx, (plugin_name, plugin_config) in enumerate(plugins):
-            if plugin_name == "beancount.ops.documents":
-                # Even without `option "documents"`, the built-in documents plugin still
-                # runs verify_document_files_exist on explicit Document directives.
-                verified_doc_entries = tuple(
-                    e for e in entries if isinstance(e, Document)
-                )
-                doc_errs, verified_doc_exists_snapshot = (
-                    _verify_document_files_with_snapshot(
-                        verified_doc_entries, options_map
-                    )
-                )
-                all_plugin_errors.extend(doc_errs)
-                continue
-
-            elif plugin_name == "beancount.plugins.check_commodity":
-                # Collect occurrences incrementally per checkpoint date.
-                prefix_occ = set()
-                c_idx = 0
-                for entry in entries:
-                    while c_idx < num_cps and entry.date >= cp_dates[c_idx]:
-                        cp_stage_states[cp_dates[c_idx]][step_idx] = {
-                            "occurrences": frozenset(prefix_occ),
-                        }
-                        c_idx += 1
-                    if isinstance(entry, Open):
-                        if entry.currencies:
-                            for cur in entry.currencies:
-                                prefix_occ.add((entry.account, cur))
-                    elif isinstance(entry, Transaction):
-                        for posting in entry.postings:
-                            if posting.units is not None:
-                                prefix_occ.add((posting.account, posting.units.currency))
-                            if posting.cost:
-                                prefix_occ.add((posting.account, posting.cost.currency))
-                            if posting.price:
-                                prefix_occ.add((posting.account, posting.price.currency))
-                    elif isinstance(entry, Balance):
-                        prefix_occ.add((entry.account, entry.amount.currency))
-                while c_idx < num_cps:
-                    cp_stage_states[cp_dates[c_idx]][step_idx] = {
-                        "occurrences": frozenset(prefix_occ),
-                    }
-                    c_idx += 1
-                cc_errors = _eval_check_commodity(
-                    prefix_occ | all_price_occurrences,
-                    declared_commodities,
-                    plugin_config,
-                )
-                all_plugin_errors.extend(cc_errors)
-
-            elif plugin_name == "fava_plugins.split_income":
-                si_mod = imported_plugins[plugin_name]
-                # Run real installed split_income chunk-by-chunk (it's stateless per
-                # transaction except tracking which net_income accounts were opened!).
-                new_entries_all = []
-                si_errors_all = []
-                opened_net = set()
-                c_idx = 0
-                chunk_start = 0
-                for i, entry in enumerate(entries):
-                    while c_idx < num_cps and entry.date >= cp_dates[c_idx]:
-                        sub = entries[chunk_start:i]
-                        if sub:
-                            sub_out, sub_errs = _call_split_income(si_mod, 
-                                sub, options_map, plugin_config or ""
-                            )
-                            filtered = []
-                            for se in sub_out:
-                                if (
-                                    isinstance(se, Open)
-                                    and se.meta
-                                    and se.meta.get("filename") == "<split_income>"
-                                ):
-                                    if se.account in opened_net:
-                                        continue
-                                    opened_net.add(se.account)
-                                filtered.append(se)
-                            filtered.sort(key=data.entry_sortkey)
-                            new_entries_all.extend(filtered)
-                            si_errors_all.extend(sub_errs)
-                        cp_stage_states[cp_dates[c_idx]][step_idx] = {
-                            "opened_net": frozenset(opened_net),
-                            "errors": list(si_errors_all),
-                        }
-                        chunk_start = i
-                        c_idx += 1
-                tail_sub = entries[chunk_start:]
-                if tail_sub:
-                    sub_out, sub_errs = _call_split_income(si_mod, 
-                        tail_sub, options_map, plugin_config or ""
-                    )
-                    filtered = []
-                    for se in sub_out:
-                        if (
-                            isinstance(se, Open)
-                            and se.meta
-                            and se.meta.get("filename") == "<split_income>"
-                        ):
-                            if se.account in opened_net:
-                                continue
-                            opened_net.add(se.account)
-                        filtered.append(se)
-                    filtered.sort(key=data.entry_sortkey)
-                    new_entries_all.extend(filtered)
-                    si_errors_all.extend(sub_errs)
-                while c_idx < num_cps:
-                    cp_stage_states[cp_dates[c_idx]][step_idx] = {
-                        "opened_net": frozenset(opened_net),
-                        "errors": list(si_errors_all),
-                    }
-                    c_idx += 1
-                entries = new_entries_all
-                all_plugin_errors.extend(si_errors_all)
-
-            elif plugin_name == "fengkx_beancount_plugins.check_non_negative":
-                monitored, invalid_errs = _collect_monitored_non_negative(entries)
-                cnn_errors_all = list(invalid_errs)
-                if monitored:
-                    padded_for_cnn, _, cnn_pad_meta = _run_pad_full(
-                        entries, options_map, cp_dates=cp_dates
-                    )
-                    straddling_pads_all.extend(cnn_pad_meta.get("straddling", ()))
-                    cnn_pad_running_snaps = cnn_pad_meta.get("pad_running_snaps") or {}
-                    # Snapshot pre-pad balances via COW (zero full-dict Inventory copies!).
-                    pre_cnn_snap = {}
-                    pre_cnn_cow = _CowInventoryMap(pre_cnn_snap)
-                    c_idx_p = 0
-                    for e in entries:
-                        while c_idx_p < num_cps and e.date >= cp_dates[c_idx_p]:
-                            if pre_cnn_cow._owned:
-                                pre_cnn_snap = pre_cnn_cow.commit_snapshot()
-                                pre_cnn_cow = _CowInventoryMap(pre_cnn_snap)
-                            cp_stage_states[cp_dates[c_idx_p]][(step_idx, "pre_pad")] = {
-                                "pre_pad_balances": pre_cnn_snap,
-                            }
-                            c_idx_p += 1
-                        if isinstance(e, Transaction):
-                            for p in e.postings:
-                                pre_cnn_cow[p.account].add_position(p)
-                    if pre_cnn_cow._owned:
-                        pre_cnn_snap = pre_cnn_cow.commit_snapshot()
-                    while c_idx_p < num_cps:
-                        cp_stage_states[cp_dates[c_idx_p]][(step_idx, "pre_pad")] = {
-                            "pre_pad_balances": pre_cnn_snap,
-                        }
-                        c_idx_p += 1
-
-                    # Walk padded_for_cnn chronologically, snapshotting cnn_balances via COW.
-                    cnn_snap = {}
-                    c_idx = 0
-                    chunk_start = 0
-                    for i, e in enumerate(padded_for_cnn):
-                        while c_idx < num_cps and e.date >= cp_dates[c_idx]:
-                            sub = padded_for_cnn[chunk_start:i]
-                            if sub:
-                                cnn_cow = _CowInventoryMap(cnn_snap)
-                                cnn_errors_all.extend(
-                                    _run_check_non_negative_chunk(
-                                        sub, monitored, cnn_cow
-                                    )
-                                )
-                                cnn_snap = cnn_cow.commit_snapshot()
-                            d_cp = cp_dates[c_idx]
-                            cp_stage_states[d_cp][step_idx] = {
-                                "monitored": monitored,
-                                "balances": cnn_snap,
-                                "errors": list(cnn_errors_all),
-                                "pad_running_balances": cnn_pad_running_snaps.get(
-                                    d_cp, {}
-                                ),
-                            }
-                            chunk_start = i
-                            c_idx += 1
-                    tail_sub = padded_for_cnn[chunk_start:]
-                    if tail_sub:
-                        cnn_cow = _CowInventoryMap(cnn_snap)
-                        cnn_errors_all.extend(
-                            _run_check_non_negative_chunk(
-                                tail_sub, monitored, cnn_cow
-                            )
-                        )
-                        cnn_snap = cnn_cow.commit_snapshot()
-                    while c_idx < num_cps:
-                        d_cp = cp_dates[c_idx]
-                        cp_stage_states[d_cp][step_idx] = {
-                            "monitored": monitored,
-                            "balances": cnn_snap,
-                            "errors": list(cnn_errors_all),
-                            "pad_running_balances": cnn_pad_running_snaps.get(
-                                d_cp, {}
-                            ),
-                        }
-                        c_idx += 1
-                else:
-                    for d in cp_dates:
-                        cp_stage_states[d][step_idx] = {
-                            "monitored": monitored,
-                            "balances": {},
-                            "errors": list(cnn_errors_all),
-                            "pad_running_balances": {},
-                        }
-                all_plugin_errors.extend(cnn_errors_all)
-
-            elif plugin_name == "beancount.ops.pad":
-                # Capture pre-pad balances via COW at each checkpoint date before padding.
+        for step_idx, (plugin_name, _plugin_config) in enumerate(post_ops):
+            if plugin_name == "beancount.ops.pad":
                 pre_pad_snap = {}
                 pre_pad_cow = _CowInventoryMap(pre_pad_snap)
                 c_idx = 0
@@ -2485,20 +2363,24 @@ class IncrementalLedgerEngine:
                 straddling_pads_all.extend(pad_meta.get("straddling", ()))
                 pad_running_snaps = pad_meta.get("pad_running_snaps") or {}
 
-                # Record per-checkpoint pad errors, exact chronological pad_running_balances,
-                # and active pads.
                 pad_errs_by_date = []
                 for pe in pad_errs:
-                    d_err = pe.entry.date if getattr(pe, "entry", None) is not None else datetime.date.min
+                    d_err = (
+                        pe.entry.date
+                        if getattr(pe, "entry", None) is not None
+                        else datetime.date.min
+                    )
                     pad_errs_by_date.append((d_err, pe))
 
-                active_pad_by_acct = {}  # acct -> (pad_date, set_of_padded_currencies)
+                active_pad_by_acct = {}
                 c_idx = 0
                 for e in padded_entries:
                     while c_idx < num_cps and e.date >= cp_dates[c_idx]:
                         d_cp = cp_dates[c_idx]
                         st = cp_stage_states[d_cp][step_idx]
-                        st["pad_errors"] = [pe for d_err, pe in pad_errs_by_date if d_err < d_cp]
+                        st["pad_errors"] = [
+                            pe for d_err, pe in pad_errs_by_date if d_err < d_cp
+                        ]
                         st["pad_running_balances"] = pad_running_snaps.get(d_cp, {})
                         st["active_pads"] = {
                             acct: (pdate, frozenset(lots))
@@ -2515,7 +2397,9 @@ class IncrementalLedgerEngine:
                 while c_idx < num_cps:
                     d_cp = cp_dates[c_idx]
                     st = cp_stage_states[d_cp][step_idx]
-                    st["pad_errors"] = [pe for d_err, pe in pad_errs_by_date if d_err < d_cp]
+                    st["pad_errors"] = [
+                        pe for d_err, pe in pad_errs_by_date if d_err < d_cp
+                    ]
                     st["pad_running_balances"] = pad_running_snaps.get(d_cp, {})
                     st["active_pads"] = {
                         acct: (pdate, frozenset(lots))
@@ -2524,7 +2408,7 @@ class IncrementalLedgerEngine:
                     c_idx += 1
 
                 entries = padded_entries
-                all_plugin_errors.extend(pad_errs)
+                post_op_errors.extend(pad_errs)
 
             elif plugin_name == "beancount.ops.balance":
                 open_close_map = getters.get_account_open_close(entries)
@@ -2577,10 +2461,9 @@ class IncrementalLedgerEngine:
                     cp_final_balances[cp_dates[c_idx]] = bal_snap
                     c_idx += 1
                 entries = new_entries_all
-                all_plugin_errors.extend(bal_errors_all)
+                post_op_errors.extend(bal_errors_all)
                 final_post_balances = bal_snap
 
-        # If plugin_processing_mode == "raw" and balance didn't run, accumulate final balances now.
         if final_post_balances is None:
             final_snap = {}
             final_cow = _CowInventoryMap(final_snap)
@@ -2602,7 +2485,7 @@ class IncrementalLedgerEngine:
                 c_idx += 1
             final_post_balances = final_snap
 
-        # Step 3: Validation + summary extraction with per-checkpoint snapshots!
+        # Validation + summary extraction with per-checkpoint snapshots.
         open_close_map = getters.get_account_open_close(entries)
         open_currencies_map = {
             e.account: tuple(e.currencies)
@@ -2612,7 +2495,6 @@ class IncrementalLedgerEngine:
         all_known_accounts = set(open_close_map.keys()) | set(final_post_balances.keys())
         children_map = _build_children_map(all_known_accounts)
 
-        # Static structural validations (tiny subsets!)
         open_close_entries = [e for e in entries if isinstance(e, (Open, Close))]
         commodity_entries = [e for e in entries if isinstance(e, Commodity)]
         document_entries = [e for e in entries if isinstance(e, Document)]
@@ -2627,7 +2509,6 @@ class IncrementalLedgerEngine:
             validation_ops.validate_documents_paths(document_entries, options_map)
         )
 
-        # Chronological validations + summary extraction in chunked pass.
         active_set = set()
         opened_accounts = set()
         active_error_pairs_all = []
@@ -2687,7 +2568,7 @@ class IncrementalLedgerEngine:
         prev_cp_closes = {}
         prev_cp_pad_files = {}
 
-        def _format_single_account(acct_name, open_info, close_str, own_inv, tot_inv):
+        def _format_single_account(open_info, close_str, own_inv, tot_inv):
             open_date, currencies = open_info
             return {
                 "open": open_date,
@@ -2708,10 +2589,8 @@ class IncrementalLedgerEngine:
         def _make_cp(d_cp, prefix_count):
             nonlocal prev_cp_f_bals, prev_cp_own_cost, prev_cp_total_cost
             nonlocal prev_cp_fmt_accounts, prev_cp_opens, prev_cp_closes, prev_cp_pad_files
-            b_bals, b_errs = cp_booking[d_cp]
             f_bals = cp_final_balances[d_cp]
 
-            # Incremental own_cost via O(1) identity check against COW snapshot!
             own_cost_cp = dict(prev_cp_own_cost)
             changed_own = set()
             for acct, inv in f_bals.items():
@@ -2726,7 +2605,6 @@ class IncrementalLedgerEngine:
                     changed_own.add(acct)
                     own_cost_cp.pop(acct, None)
 
-            # Incremental total_cost ONLY for ancestors of changed accounts!
             total_cost_cp = dict(prev_cp_total_cost)
             dirty_ancestors = set()
             for acct in changed_own:
@@ -2743,7 +2621,6 @@ class IncrementalLedgerEngine:
                 else:
                     total_cost_cp.pop(anc, None)
 
-            # Incremental formatted_accounts ONLY for dirty accounts + new opens/closes!
             fmt_accounts_cp = dict(prev_cp_fmt_accounts)
             dirty_fmt = set(dirty_ancestors)
             for acct, oi in opens_all.items():
@@ -2756,14 +2633,12 @@ class IncrementalLedgerEngine:
                 oi = opens_all.get(acct)
                 if oi is not None:
                     fmt_accounts_cp[acct] = _format_single_account(
-                        acct,
                         oi,
                         closes_all.get(acct, ""),
                         own_cost_cp.get(acct),
                         total_cost_cp.get(acct),
                     )
 
-            # Incremental formatted_pads ONLY for files touched since previous checkpoint!
             fmt_pads_cp = dict(prev_cp_pad_files)
             for fn in dirty_pad_files_since_cp:
                 line_map = pad_amounts_all.get(fn)
@@ -2793,18 +2668,16 @@ class IncrementalLedgerEngine:
             prev_cp_closes = dict(closes_all)
             prev_cp_pad_files = fmt_pads_cp
 
-            # Extract unfulfilled active pads at d_cp across all pad steps
             unfulfilled_pads = {}
-            for st_key, st_val in cp_stage_states[d_cp].items():
+            for st_val in cp_stage_states[d_cp].values():
                 if isinstance(st_val, dict) and "active_pads" in st_val:
                     for acct, (pdate, lots) in st_val["active_pads"].items():
                         prev_ap = unfulfilled_pads.get(acct)
                         if prev_ap is None or pdate < prev_ap[0]:
                             unfulfilled_pads[acct] = (pdate, lots)
-            return _Checkpoint(
+            return _PostCheckpoint(
                 date=d_cp,
-                booking_balances=b_bals,
-                booking_errors=b_errs,
+                post_input_prefix_count=post_input_prefix_counts[d_cp],
                 stage_states=cp_stage_states[d_cp],
                 final_balances=f_bals,
                 own_cost_by_account=own_cost_cp,
@@ -2855,18 +2728,116 @@ class IncrementalLedgerEngine:
         active_errors = _finalize_active_account_errors(
             active_error_pairs_all, opened_accounts
         )
-        all_errors = (
-            parse_errors
-            + booking_errors_all
-            + all_plugin_errors
-            + static_val_errors
+        validation_errors = (
+            static_val_errors
             + active_errors
             + currency_errors_all
             + dup_balance_errors_all
             + txn_balance_errors_all
         )
 
-        # Build final state
+        own_cost, total_cost = _compute_cost_balances_from_inventories(final_post_balances)
+        accounts = {}
+        for acct_name, oi in opens_all.items():
+            accounts[acct_name] = _format_single_account(
+                oi,
+                closes_all.get(acct_name, ""),
+                own_cost.get(acct_name),
+                total_cost.get(acct_name),
+            )
+        pad_output = _format_pad_output(pad_amounts_all)
+
+        res = _PostResult()
+        res.final_entries = entries
+        res.post_op_errors = post_op_errors
+        res.validation_errors = validation_errors
+        res.static_validation_errors = static_val_errors
+        res.open_close_map = open_close_map
+        res.open_currencies_map = open_currencies_map
+        res.children_map = children_map
+        res.all_known_accounts = frozenset(all_known_accounts)
+        res.non_price_straddling_pads = tuple(straddling_pads_all)
+        res.checkpoints = checkpoints
+        res.checkpoint_dates = [cp.date for cp in checkpoints]
+        res.accounts = accounts
+        res.pad_output = pad_output
+        res.flags = flags_all
+        res.commodities = commodities_all
+        res.tags = tags_all
+        res.links = links_all
+        res.payees = payees_all
+        res.narrations = narrations_all
+        res.post_options_fingerprint = _compute_options_fingerprint(options_map)
+        return res
+
+    def _build_full(self, entry_file, file_order, file_records, load_errors):
+        options_map = self._aggregate_options(file_order, file_records)
+        plugins = tuple(_get_effective_plugins(options_map))
+        pipeline_mode, has_pre_docs, middle_plugins, post_ops = _split_plugin_pipeline(
+            plugins, options_map
+        )
+
+        if pipeline_mode == "fallback":
+            return self._build_with_unknown_plugins(
+                entry_file, file_order, file_records, load_errors, options_map, plugins
+            )
+
+        parse_errors = self._gather_all_parse_errors(file_order, file_records, load_errors)
+
+        # Stage 1: Booking with date-boundary checkpoints.
+        (
+            booked_non_price,
+            booking_errors,
+            booking_methods,
+            booking_checkpoints,
+            booking_cp_dates,
+        ) = self._build_booking_full(file_order, file_records, options_map)
+
+        verified_doc_entries = ()
+        verified_doc_exists_snapshot = ()
+        pre_doc_errors = []
+        if has_pre_docs:
+            verified_doc_entries = tuple(
+                e for e in booked_non_price if isinstance(e, Document)
+            )
+            pre_doc_errors, verified_doc_exists_snapshot = (
+                _verify_document_files_with_snapshot(verified_doc_entries, options_map)
+            )
+
+        # Stage 2: Native execution of arbitrary user/auto plugins (two_stage only).
+        sorted_price_entries = []
+        middle_plugin_errors = []
+        post_options_map = options_map
+        if pipeline_mode == "two_stage":
+            sorted_price_entries = self._gather_sorted_prices(file_order, file_records)
+            plugin_input = [_clone_parsed_entry(e) for e in booked_non_price]
+            if sorted_price_entries:
+                plugin_input.extend(
+                    _clone_parsed_entry(e) for e in sorted_price_entries
+                )
+                plugin_input.sort(key=data.entry_sortkey)
+            post_options_map = _clone_options_map(options_map)
+            post_plugin_entries, middle_plugin_errors = _run_user_plugins_native(
+                plugin_input, post_options_map, middle_plugins
+            )
+            post_input_non_price = [
+                e for e in post_plugin_entries if not isinstance(e, Price)
+            ]
+        else:
+            post_input_non_price = booked_non_price
+
+        # Stage 3: Post builtin ops (pad/balance) + validation + incremental balances.
+        post_res = self._build_post_full(post_input_non_price, post_options_map, post_ops)
+
+        all_errors = (
+            parse_errors
+            + booking_errors
+            + pre_doc_errors
+            + middle_plugin_errors
+            + post_res.post_op_errors
+            + post_res.validation_errors
+        )
+
         state = _LedgerState()
         state.entry_file = entry_file
         state.file_order = file_order
@@ -2875,42 +2846,42 @@ class IncrementalLedgerEngine:
         state.load_errors = load_errors
         state.options_map = options_map
         state.plugins = plugins
-        state.all_plugins_incremental = True
+        state.pipeline_mode = pipeline_mode
+        state.has_pre_docs = has_pre_docs
+        state.middle_plugins = middle_plugins
+        state.post_ops = post_ops
+        state.all_plugins_incremental = pipeline_mode == "builtin_only"
         state.booking_methods = booking_methods
-        state.declared_commodities = declared_commodities
-        state.open_close_map = open_close_map
-        state.open_currencies_map = open_currencies_map
-        state.children_map = children_map
-        state.all_known_accounts = frozenset(all_known_accounts)
-        state.static_validation_errors = static_val_errors
+        state.booked_non_price = booked_non_price
+        state.booking_errors = booking_errors
+        state.booking_checkpoints = booking_checkpoints
+        state.booking_checkpoint_dates = booking_cp_dates
+        state.sorted_price_entries = sorted_price_entries
+        state.post_input_non_price = post_input_non_price
+        state.post_result = post_res
         state.document_entries = verified_doc_entries
         state.document_exists_snapshot = verified_doc_exists_snapshot
-        state.booking_errors_count = len(booking_errors_all)
-        state.checkpoints = checkpoints
-        state.checkpoint_dates = [cp.date for cp in checkpoints]
-        state.final_entries = entries
+        state.booking_errors_count = len(booking_errors)
+        state.checkpoints = post_res.checkpoints
+        state.checkpoint_dates = post_res.checkpoint_dates
+        state.final_entries = post_res.final_entries
         state.final_errors = all_errors
-        state.final_options = options_map
-        state.non_price_straddling_pads = tuple(straddling_pads_all)
+        state.final_options = post_options_map
 
-        own_cost, total_cost = _compute_cost_balances_from_inventories(final_post_balances)
-        self._populate_outputs(
+        self._populate_outputs_prebuilt(
             state,
             entry_file,
             file_order,
             file_records,
             all_errors,
-            flags_all,
-            pad_amounts_all,
-            opens_all,
-            closes_all,
-            own_cost,
-            total_cost,
-            commodities_all,
-            tags_all,
-            links_all,
-            payees_all,
-            narrations_all,
+            post_res.flags,
+            post_res.pad_output,
+            post_res.accounts,
+            post_res.commodities,
+            post_res.tags,
+            post_res.links,
+            post_res.payees,
+            post_res.narrations,
         )
         self._state = state
         return state
@@ -2983,14 +2954,10 @@ class IncrementalLedgerEngine:
     def _resume_price_or_comment_only(
         self, prev, entry_file, file_order, file_records, load_errors
     ):
-        """Ultra-fast path when only Price directives or comments changed (~1-3ms)."""
+        """Ultra-fast path for builtin_only ledgers when only Price or comments changed."""
         parse_errors = self._gather_all_parse_errors(file_order, file_records, load_errors)
         prev_parse_errors = self._gather_all_parse_errors(
             prev.file_order, prev.file_records, prev.load_errors
-        )
-        # Re-evaluate check_commodity if present (since Price currencies may have changed).
-        has_cc = any(
-            name == "beancount.plugins.check_commodity" for name, _ in prev.plugins
         )
         doc_errors = None
         new_doc_snapshot = prev.document_exists_snapshot
@@ -3002,8 +2969,7 @@ class IncrementalLedgerEngine:
             doc_changed = new_doc_snapshot != prev.document_exists_snapshot
 
         if (
-            not has_cc
-            and not doc_changed
+            not doc_changed
             and len(parse_errors) == len(prev_parse_errors)
             and all(
                 a.message == b.message and a.source == b.source
@@ -3016,11 +2982,6 @@ class IncrementalLedgerEngine:
             prev.load_errors = load_errors
             return prev
 
-        # Keep all non-parse/non-check_commodity/non-document-existence errors verbatim;
-        # replace parse, document-existence, and check_commodity errors in original order.
-        from beancount.plugins import check_commodity as cc_mod
-
-        cc_error_types = (cc_mod.CheckCommodityError, cc_mod.ConfigError)
         prev_parse_len = len(prev_parse_errors)
         booking_end = prev_parse_len + prev.booking_errors_count
         retained_booking_errors = prev.final_errors[prev_parse_len:booking_end]
@@ -3029,34 +2990,18 @@ class IncrementalLedgerEngine:
             retained_after = [
                 err
                 for err in after_booking
-                if not isinstance(err, cc_error_types)
-                and not isinstance(err, documents_ops.DocumentError)
+                if not isinstance(err, documents_ops.DocumentError)
             ]
             refreshed_doc_errors = doc_errors or []
         else:
-            retained_after = [
-                err for err in after_booking if not isinstance(err, cc_error_types)
-            ]
+            retained_after = after_booking
             refreshed_doc_errors = []
-        cc_errors = []
-        if has_cc:
-            all_price_occ = self._gather_all_price_occurrences(file_order, file_records)
-            non_price_occ = _extract_commodity_occurrences(prev.final_entries)
-            for name, cfg in prev.plugins:
-                if name == "beancount.plugins.check_commodity":
-                    cc_errors.extend(
-                        _eval_check_commodity(
-                            non_price_occ | all_price_occ,
-                            prev.declared_commodities,
-                            cfg,
-                        )
-                    )
+
         all_errors = (
             parse_errors
             + retained_booking_errors
             + refreshed_doc_errors
             + retained_after
-            + cc_errors
         )
         error_list = self._format_error_list(
             all_errors, prev.final_entries, file_order, file_records, entry_file
@@ -3079,17 +3024,31 @@ class IncrementalLedgerEngine:
             }
         return prev
 
-    def _select_safe_checkpoint(self, prev, dirty_date, file_order, file_records):
-        """Find the latest checkpoint <= dirty_date that has zero Pad straddling."""
-        cp_dates = prev.checkpoint_dates
+    def _select_safe_post_checkpoint(self, prev_post, dirty_date, post_input_non_price):
+        """Find the latest post-stage checkpoint <= dirty_date with zero Pad straddling."""
+        cp_dates = prev_post.checkpoint_dates
+        if not cp_dates:
+            return -1, None
         idx = bisect.bisect_right(cp_dates, dirty_date) - 1
         while idx >= 0:
-            cp = prev.checkpoints[idx]
+            cp = prev_post.checkpoints[idx]
             cp_date = cp.date
 
-            # Check 1: Did any Pad < cp_date get fulfilled by a Balance >= dirty_date in previous run?
+            # Verify prefix boundary aligns with post_input_non_price.
+            pcount = cp.post_input_prefix_count
+            if pcount > len(post_input_non_price):
+                idx -= 1
+                continue
+            if pcount > 0 and post_input_non_price[pcount - 1].date >= cp_date:
+                idx -= 1
+                continue
+            if pcount < len(post_input_non_price) and post_input_non_price[pcount].date < cp_date:
+                idx -= 1
+                continue
+
+            # Check 1: Did any Pad < cp_date get fulfilled by a Balance >= dirty_date previously?
             straddle_pad_date = None
-            for pad_date, _pad_acct, max_bal_date in prev.non_price_straddling_pads:
+            for pad_date, _pad_acct, max_bal_date in prev_post.non_price_straddling_pads:
                 if pad_date < cp_date and max_bal_date >= dirty_date:
                     if straddle_pad_date is None or pad_date < straddle_pad_date:
                         straddle_pad_date = pad_date
@@ -3098,25 +3057,19 @@ class IncrementalLedgerEngine:
                 idx = bisect.bisect_right(cp_dates, straddle_pad_date) - 1
                 continue
 
-            # Check 2: Does any Balance >= cp_date in the NEW files match an unfulfilled
-            # active Pad < cp_date (BEFORE any newer Pad >= cp_date overrides that account)?
+            # Check 2: Does any Balance >= cp_date in the NEW post_input match an unfulfilled
+            # active Pad < cp_date (before any newer Pad >= cp_date overrides that account)?
             if cp.unfulfilled_pads:
                 first_new_pad = {}
                 suffix_balances = []
-                for fn in file_order:
-                    rec = file_records[fn]
-                    if rec.max_non_price_date is None or rec.max_non_price_date < cp_date:
-                        continue
-                    for e in rec.non_price_entries:
-                        if e.date < cp_date:
-                            continue
-                        if isinstance(e, Pad):
-                            if e.account in cp.unfulfilled_pads:
-                                prev_d = first_new_pad.get(e.account)
-                                if prev_d is None or e.date < prev_d:
-                                    first_new_pad[e.account] = e.date
-                        elif isinstance(e, Balance):
-                            suffix_balances.append(e)
+                for e in post_input_non_price[pcount:]:
+                    if isinstance(e, Pad):
+                        if e.account in cp.unfulfilled_pads:
+                            prev_d = first_new_pad.get(e.account)
+                            if prev_d is None or e.date < prev_d:
+                                first_new_pad[e.account] = e.date
+                    elif isinstance(e, Balance):
+                        suffix_balances.append(e)
 
                 earliest_conflict_pad = None
                 for e in suffix_balances:
@@ -3143,144 +3096,44 @@ class IncrementalLedgerEngine:
 
         return -1, None
 
-    def _resume_from_checkpoint(
-        self, prev, cp_idx, cp, dirty_date, entry_file, file_order, file_records, load_errors
+    def _resume_post_stage(
+        self, prev_post, post_input_non_price, dirty_date, options_map, post_ops
     ):
-        """Incrementally re-evaluate ONLY entries with date >= cp.date!"""
+        """Stage 3 incremental resume for both builtin_only and two_stage pipelines."""
+        cp_idx, cp = self._select_safe_post_checkpoint(
+            prev_post, dirty_date, post_input_non_price
+        )
+        if cp is None:
+            return self._build_post_full(post_input_non_price, options_map, post_ops)
+
         cp_date = cp.date
-        options_map = prev.options_map
-        plugins = prev.plugins
-        parse_errors = self._gather_all_parse_errors(file_order, file_records, load_errors)
+        suffix_in = post_input_non_price[cp.post_input_prefix_count :]
 
-        # Gather ONLY raw non-Price entries with date >= cp_date from files whose max_date >= cp_date!
-        suffix_raw = []
-        for fn in file_order:
-            rec = file_records[fn]
-            if rec.max_non_price_date is None or rec.max_non_price_date < cp_date:
-                continue
-            for e in rec.non_price_entries:
-                if e.date >= cp_date:
-                    suffix_raw.append(_clone_parsed_entry(e))
-        suffix_raw.sort(key=data.entry_sortkey)
-
-        # If the suffix is large (e.g. mid-ledger edit), rebuild checkpoints across
-        # the suffix so subsequent edits anywhere later (especially at the tail)
-        # immediately resume in ~6ms instead of re-evaluating the whole suffix!
-        if len(suffix_raw) > 150:
+        if len(suffix_in) > 150:
             suffix_cp_dates = [
-                d for d in self._select_checkpoint_dates(suffix_raw) if d > cp_date
+                d for d in self._select_checkpoint_dates(suffix_in) if d > cp_date
             ]
             if suffix_cp_dates:
-                return self._resume_with_suffix_checkpoints(
-                    prev,
+                return self._resume_post_with_suffix_checkpoints(
+                    prev_post,
                     cp_idx,
                     cp,
-                    suffix_raw,
+                    suffix_in,
                     suffix_cp_dates,
-                    entry_file,
-                    file_order,
-                    file_records,
-                    load_errors,
-                    parse_errors,
+                    options_map,
+                    post_ops,
                 )
 
-        # Step 1: Incremental booking with COW balances!
-        cow_booking_balances = _CowInventoryMap(cp.booking_balances)
-        suffix_booked, suffix_booking_errors, cow_booking_balances = _book_chunk(
-            suffix_raw, options_map, prev.booking_methods, cow_booking_balances
-        )
-        booking_errors_all = list(cp.booking_errors) + suffix_booking_errors
-
-        # Step 2: Run plugins on suffix ONLY!
-        suffix_entries = suffix_booked
-        all_plugin_errors = []
+        suffix_entries = suffix_in
+        post_op_errors = []
         suffix_straddling_pads = []
-        all_price_occurrences = None
         cow_final_balances = None
-        open_close_map = prev.open_close_map
-        children_map = prev.children_map
-        all_known_accounts = prev.all_known_accounts
-        extra_opened_in_suffix = False
-        verified_doc_entries = prev.document_entries
-        verified_doc_exists_snapshot = prev.document_exists_snapshot
+        open_close_map = prev_post.open_close_map
+        children_map = prev_post.children_map
+        all_known_accounts = prev_post.all_known_accounts
 
-        for step_idx, (plugin_name, plugin_config) in enumerate(plugins):
-            if plugin_name == "beancount.ops.documents":
-                # Re-run verify_document_files_exist on the structural Document entries
-                # (any added/removed/edited Document entry triggers _build_full).
-                if verified_doc_entries:
-                    doc_errs, verified_doc_exists_snapshot = (
-                        _verify_document_files_with_snapshot(
-                            verified_doc_entries, options_map
-                        )
-                    )
-                    all_plugin_errors.extend(doc_errs)
-                continue
-
-            elif plugin_name == "beancount.plugins.check_commodity":
-                if all_price_occurrences is None:
-                    all_price_occurrences = self._gather_all_price_occurrences(
-                        file_order, file_records
-                    )
-                prefix_occ = cp.stage_states[step_idx]["occurrences"]
-                suffix_occ = _extract_commodity_occurrences(suffix_entries)
-                cc_errors = _eval_check_commodity(
-                    prefix_occ | suffix_occ | all_price_occurrences,
-                    prev.declared_commodities,
-                    plugin_config,
-                )
-                all_plugin_errors.extend(cc_errors)
-
-            elif plugin_name == "fava_plugins.split_income":
-                st = cp.stage_states[step_idx]
-                opened_net = set(st["opened_net"])
-                si_errors = list(st["errors"])
-                if suffix_entries:
-                    si_mod = importlib.import_module(plugin_name)
-                    sub_out, sub_errs = _call_split_income(si_mod, 
-                        suffix_entries, options_map, plugin_config or ""
-                    )
-                    filtered = []
-                    for se in sub_out:
-                        if (
-                            isinstance(se, Open)
-                            and se.meta
-                            and se.meta.get("filename") == "<split_income>"
-                        ):
-                            if se.account in opened_net:
-                                continue
-                            opened_net.add(se.account)
-                            extra_opened_in_suffix = True
-                        filtered.append(se)
-                    if len(filtered) != len(suffix_entries):
-                        filtered.sort(key=data.entry_sortkey)
-                    suffix_entries = filtered
-                    si_errors.extend(sub_errs)
-                all_plugin_errors.extend(si_errors)
-
-            elif plugin_name == "fengkx_beancount_plugins.check_non_negative":
-                st = cp.stage_states[step_idx]
-                monitored = st["monitored"]
-                cnn_errors = list(st["errors"])
-                if monitored and suffix_entries:
-                    pre_st = cp.stage_states.get((step_idx, "pre_pad"))
-                    pre_bals = pre_st["pre_pad_balances"] if pre_st else cp.booking_balances
-                    padded_suffix, _, cnn_pad_meta = _run_pad_suffix(
-                        suffix_entries,
-                        options_map,
-                        pre_bals,
-                        st.get("pad_running_balances"),
-                        all_known_accounts,
-                        known_children_map=children_map,
-                    )
-                    suffix_straddling_pads.extend(cnn_pad_meta.get("straddling", ()))
-                    cow_cnn = _CowInventoryMap(st["balances"])
-                    cnn_errors.extend(
-                        _run_check_non_negative_chunk(padded_suffix, monitored, cow_cnn)
-                    )
-                all_plugin_errors.extend(cnn_errors)
-
-            elif plugin_name == "beancount.ops.pad":
+        for step_idx, (plugin_name, _plugin_config) in enumerate(post_ops):
+            if plugin_name == "beancount.ops.pad":
                 st = cp.stage_states[step_idx]
                 pad_errors = list(st["pad_errors"])
                 if suffix_entries:
@@ -3294,12 +3147,11 @@ class IncrementalLedgerEngine:
                     )
                     suffix_straddling_pads.extend(pad_meta.get("straddling", ()))
                     pad_errors.extend(suffix_pad_errs)
-                all_plugin_errors.extend(pad_errors)
+                post_op_errors.extend(pad_errors)
 
             elif plugin_name == "beancount.ops.balance":
                 st = cp.stage_states[step_idx]
                 bal_errors = list(st["errors"])
-                # Update open_close_map / children_map if split_income added a new Open or new accounts appeared
                 suffix_new_accounts = set()
                 for e in suffix_entries:
                     if isinstance(e, Transaction):
@@ -3309,15 +3161,9 @@ class IncrementalLedgerEngine:
                     elif isinstance(e, (Balance, Open)):
                         if e.account not in all_known_accounts:
                             suffix_new_accounts.add(e.account)
-                if extra_opened_in_suffix:
-                    open_close_map = dict(open_close_map)
-                    for e in suffix_entries:
-                        if isinstance(e, Open) and e.account not in open_close_map:
-                            open_close_map[e.account] = (e, None)
                 if suffix_new_accounts:
-                    children_map = _build_children_map(
-                        all_known_accounts | suffix_new_accounts
-                    )
+                    all_known_accounts = all_known_accounts | frozenset(suffix_new_accounts)
+                    children_map = _build_children_map(all_known_accounts)
 
                 cow_final_balances = _CowInventoryMap(st["balances"])
                 if suffix_entries:
@@ -3329,7 +3175,7 @@ class IncrementalLedgerEngine:
                         children_map,
                     )
                     bal_errors.extend(sub_bal_errs)
-                all_plugin_errors.extend(bal_errors)
+                post_op_errors.extend(bal_errors)
 
         if cow_final_balances is None:
             cow_final_balances = _CowInventoryMap(cp.final_balances)
@@ -3338,7 +3184,6 @@ class IncrementalLedgerEngine:
                     for p in e.postings:
                         cow_final_balances[p.account].add_position(p)
 
-        # Step 3: Incremental Validation on suffix ONLY!
         active_set = set(cp.active_accounts)
         opened_accounts = set(cp.opened_accounts)
         suffix_active_pairs = _validate_active_accounts_chunk(
@@ -3348,7 +3193,7 @@ class IncrementalLedgerEngine:
         active_errors = _finalize_active_account_errors(all_active_pairs, opened_accounts)
 
         currency_errors = list(cp.currency_errors) + _validate_currency_constraints_chunk(
-            suffix_entries, prev.open_currencies_map
+            suffix_entries, prev_post.open_currencies_map
         )
         dup_seen = dict(cp.dup_balance_seen)
         dup_balance_errors = list(cp.dup_balance_errors) + _validate_duplicate_balances_chunk(
@@ -3358,18 +3203,14 @@ class IncrementalLedgerEngine:
             cp.txn_balance_errors
         ) + validation_ops.validate_check_transaction_balances(suffix_entries, options_map)
 
-        all_errors = (
-            parse_errors
-            + booking_errors_all
-            + all_plugin_errors
-            + prev.static_validation_errors
+        validation_errors = (
+            prev_post.static_validation_errors
             + active_errors
             + currency_errors
             + dup_balance_errors
             + txn_balance_errors
         )
 
-        # Step 4: Incremental summary + COW cost balance recomputation!
         pad_lookup = dict(cp.pad_entries_lookup)
         suffix_summary = _extract_entry_summary_chunk(suffix_entries, pad_lookup)
         cp_sum = cp.summary
@@ -3387,7 +3228,6 @@ class IncrementalLedgerEngine:
         closes_all = dict(cp_sum["closes"])
         closes_all.update(suffix_summary["closes"])
 
-        # Recompute own_cost ONLY for accounts touched in suffix (cow_final_balances._owned)!
         own_cost = dict(cp.own_cost_by_account)
         dirty_ancestors = set()
         for acct_name in cow_final_balances._owned:
@@ -3399,7 +3239,6 @@ class IncrementalLedgerEngine:
             for anc in _account_ancestors(acct_name):
                 dirty_ancestors.add(anc)
 
-        # Incrementally update total_cost ONLY for ancestors of touched accounts!
         total_cost = dict(cp.total_cost_by_account)
         for anc in dirty_ancestors:
             agg = Inventory()
@@ -3412,7 +3251,6 @@ class IncrementalLedgerEngine:
             else:
                 total_cost.pop(anc, None)
 
-        # Incrementally update formatted accounts ONLY for dirty accounts/opens/closes!
         accounts = dict(cp.formatted_accounts)
         dirty_fmt_accts = set(dirty_ancestors)
         dirty_fmt_accts.update(suffix_summary["opens"].keys())
@@ -3440,7 +3278,6 @@ class IncrementalLedgerEngine:
                 ),
             }
 
-        # Incrementally update formatted pads ONLY for files touched in suffix!
         pad_output = dict(cp.formatted_pads)
         if suffix_summary["pad_amounts"]:
             for fn in suffix_summary["pad_amounts"]:
@@ -3462,11 +3299,69 @@ class IncrementalLedgerEngine:
                 else:
                     pad_output.pop(fn, None)
 
-        # Build updated final_entries preserving prefix slice + new suffix.
-        prefix_entries = prev.final_entries[: cp.final_prefix_entries_count]
+        prefix_entries = prev_post.final_entries[: cp.final_prefix_entries_count]
         final_entries = prefix_entries + suffix_entries
 
-        # Keep checkpoints <= cp_idx valid; discard any checkpoints > cp_idx since entries >= cp_date changed.
+        res = _PostResult()
+        res.final_entries = final_entries
+        res.post_op_errors = post_op_errors
+        res.validation_errors = validation_errors
+        res.static_validation_errors = prev_post.static_validation_errors
+        res.open_close_map = open_close_map
+        res.open_currencies_map = prev_post.open_currencies_map
+        res.children_map = children_map
+        res.all_known_accounts = all_known_accounts
+        res.non_price_straddling_pads = tuple(
+            item for item in prev_post.non_price_straddling_pads if item[0] < cp_date
+        ) + tuple(suffix_straddling_pads)
+        res.checkpoints = prev_post.checkpoints[: cp_idx + 1]
+        res.checkpoint_dates = prev_post.checkpoint_dates[: cp_idx + 1]
+        res.accounts = accounts
+        res.pad_output = pad_output
+        res.flags = flags_all
+        res.commodities = commodities_all
+        res.tags = tags_all
+        res.links = links_all
+        res.payees = payees_all
+        res.narrations = narrations_all
+        res.post_options_fingerprint = prev_post.post_options_fingerprint
+        return res
+
+    def _resume_builtin_only(
+        self, prev, dirty_date, entry_file, file_order, file_records, load_errors
+    ):
+        """Incremental resume for builtin_only ledgers (Stage 1 booking + Stage 3 post)."""
+        options_map = prev.options_map
+        parse_errors = self._gather_all_parse_errors(file_order, file_records, load_errors)
+
+        (
+            booked_non_price,
+            booking_errors,
+            booking_methods,
+            booking_checkpoints,
+            booking_cp_dates,
+        ) = self._resume_booking(prev, dirty_date, file_order, file_records, options_map)
+
+        verified_doc_entries = prev.document_entries
+        verified_doc_exists_snapshot = prev.document_exists_snapshot
+        pre_doc_errors = []
+        if prev.has_pre_docs and verified_doc_entries:
+            pre_doc_errors, verified_doc_exists_snapshot = (
+                _verify_document_files_with_snapshot(verified_doc_entries, options_map)
+            )
+
+        post_res = self._resume_post_stage(
+            prev.post_result, booked_non_price, dirty_date, options_map, prev.post_ops
+        )
+
+        all_errors = (
+            parse_errors
+            + booking_errors
+            + pre_doc_errors
+            + post_res.post_op_errors
+            + post_res.validation_errors
+        )
+
         state = _LedgerState()
         state.entry_file = entry_file
         state.file_order = file_order
@@ -3474,26 +3369,27 @@ class IncrementalLedgerEngine:
         state.file_records = file_records
         state.load_errors = load_errors
         state.options_map = options_map
-        state.plugins = plugins
+        state.plugins = prev.plugins
+        state.pipeline_mode = "builtin_only"
+        state.has_pre_docs = prev.has_pre_docs
+        state.middle_plugins = ()
+        state.post_ops = prev.post_ops
         state.all_plugins_incremental = True
-        state.booking_methods = prev.booking_methods
-        state.declared_commodities = prev.declared_commodities
-        state.open_close_map = open_close_map
-        state.open_currencies_map = prev.open_currencies_map
-        state.children_map = children_map
-        state.all_known_accounts = all_known_accounts
-        state.static_validation_errors = prev.static_validation_errors
+        state.booking_methods = booking_methods
+        state.booked_non_price = booked_non_price
+        state.booking_errors = booking_errors
+        state.booking_checkpoints = booking_checkpoints
+        state.booking_checkpoint_dates = booking_cp_dates
+        state.post_input_non_price = booked_non_price
+        state.post_result = post_res
         state.document_entries = verified_doc_entries
         state.document_exists_snapshot = verified_doc_exists_snapshot
-        state.booking_errors_count = len(booking_errors_all)
-        state.checkpoints = prev.checkpoints[: cp_idx + 1]
-        state.checkpoint_dates = prev.checkpoint_dates[: cp_idx + 1]
-        state.final_entries = final_entries
+        state.booking_errors_count = len(booking_errors)
+        state.checkpoints = post_res.checkpoints
+        state.checkpoint_dates = post_res.checkpoint_dates
+        state.final_entries = post_res.final_entries
         state.final_errors = all_errors
         state.final_options = options_map
-        state.non_price_straddling_pads = tuple(
-            item for item in prev.non_price_straddling_pads if item[0] < cp_date
-        ) + tuple(suffix_straddling_pads)
 
         self._populate_outputs_prebuilt(
             state,
@@ -3501,293 +3397,196 @@ class IncrementalLedgerEngine:
             file_order,
             file_records,
             all_errors,
-            flags_all,
-            pad_output,
-            accounts,
-            commodities_all,
-            tags_all,
-            links_all,
-            payees_all,
-            narrations_all,
+            post_res.flags,
+            post_res.pad_output,
+            post_res.accounts,
+            post_res.commodities,
+            post_res.tags,
+            post_res.links,
+            post_res.payees,
+            post_res.narrations,
         )
         self._state = state
         return state
 
-    def _resume_with_suffix_checkpoints(
+    def _resume_two_stage(
+        self, prev, dirty_date, price_only, entry_file, file_order, file_records, load_errors
+    ):
+        """Generic two-stage incremental resume for ledgers with arbitrary user plugins:
+        Stage 1 (checkpointed booking) -> Stage 2 (native user plugins) -> Stage 3 (diff + checkpointed post ops).
+        """
+        options_map = prev.options_map
+        parse_errors = self._gather_all_parse_errors(file_order, file_records, load_errors)
+
+        # Stage 1: Reuse or incrementally resume booking.
+        if price_only:
+            booked_non_price = prev.booked_non_price
+            booking_errors = prev.booking_errors
+            booking_methods = prev.booking_methods
+            booking_checkpoints = prev.booking_checkpoints
+            booking_cp_dates = prev.booking_checkpoint_dates
+        else:
+            (
+                booked_non_price,
+                booking_errors,
+                booking_methods,
+                booking_checkpoints,
+                booking_cp_dates,
+            ) = self._resume_booking(
+                prev, dirty_date, file_order, file_records, options_map
+            )
+
+        # Refresh sorted_price_entries only if any file with Price entries changed.
+        prices_changed = any(
+            prev.file_records[fn].version != file_records[fn].version
+            and (prev.file_records[fn].price_entries or file_records[fn].price_entries)
+            for fn in file_order
+        )
+        if prices_changed:
+            sorted_price_entries = self._gather_sorted_prices(file_order, file_records)
+        else:
+            sorted_price_entries = prev.sorted_price_entries
+
+        verified_doc_entries = prev.document_entries
+        verified_doc_exists_snapshot = prev.document_exists_snapshot
+        pre_doc_errors = []
+        if prev.has_pre_docs and verified_doc_entries:
+            pre_doc_errors, verified_doc_exists_snapshot = (
+                _verify_document_files_with_snapshot(verified_doc_entries, options_map)
+            )
+
+        # Stage 2: Execute arbitrary user plugins natively on defensively cloned entries.
+        plugin_input = [_clone_parsed_entry(e) for e in booked_non_price]
+        if sorted_price_entries:
+            plugin_input.extend(_clone_parsed_entry(e) for e in sorted_price_entries)
+            plugin_input.sort(key=data.entry_sortkey)
+        post_options_map = _clone_options_map(options_map)
+        post_plugin_entries, middle_plugin_errors = _run_user_plugins_native(
+            plugin_input, post_options_map, prev.middle_plugins
+        )
+        post_input_non_price = [
+            e for e in post_plugin_entries if not isinstance(e, Price)
+        ]
+
+        # Stage 3: Diff post-plugin output against previous run and resume post checkpoints!
+        post_opts_fp = _compute_options_fingerprint(post_options_map)
+        if post_opts_fp != prev.post_result.post_options_fingerprint:
+            post_res = self._build_post_full(
+                post_input_non_price, post_options_map, prev.post_ops
+            )
+        else:
+            changed, structural_changed, post_dirty_date = _diff_entry_lists_exact(
+                prev.post_input_non_price, post_input_non_price
+            )
+            if not changed:
+                post_res = prev.post_result
+            elif structural_changed:
+                post_res = self._build_post_full(
+                    post_input_non_price, post_options_map, prev.post_ops
+                )
+            else:
+                post_res = self._resume_post_stage(
+                    prev.post_result,
+                    post_input_non_price,
+                    post_dirty_date,
+                    post_options_map,
+                    prev.post_ops,
+                )
+
+        all_errors = (
+            parse_errors
+            + booking_errors
+            + pre_doc_errors
+            + middle_plugin_errors
+            + post_res.post_op_errors
+            + post_res.validation_errors
+        )
+
+        state = _LedgerState()
+        state.entry_file = entry_file
+        state.file_order = file_order
+        state.file_versions = tuple(file_records[fn].version for fn in file_order)
+        state.file_records = file_records
+        state.load_errors = load_errors
+        state.options_map = options_map
+        state.plugins = prev.plugins
+        state.pipeline_mode = "two_stage"
+        state.has_pre_docs = prev.has_pre_docs
+        state.middle_plugins = prev.middle_plugins
+        state.post_ops = prev.post_ops
+        state.all_plugins_incremental = False
+        state.booking_methods = booking_methods
+        state.booked_non_price = booked_non_price
+        state.booking_errors = booking_errors
+        state.booking_checkpoints = booking_checkpoints
+        state.booking_checkpoint_dates = booking_cp_dates
+        state.sorted_price_entries = sorted_price_entries
+        state.post_input_non_price = post_input_non_price
+        state.post_result = post_res
+        state.document_entries = verified_doc_entries
+        state.document_exists_snapshot = verified_doc_exists_snapshot
+        state.booking_errors_count = len(booking_errors)
+        state.checkpoints = post_res.checkpoints
+        state.checkpoint_dates = post_res.checkpoint_dates
+        state.final_entries = post_res.final_entries
+        state.final_errors = all_errors
+        state.final_options = post_options_map
+
+        self._populate_outputs_prebuilt(
+            state,
+            entry_file,
+            file_order,
+            file_records,
+            all_errors,
+            post_res.flags,
+            post_res.pad_output,
+            post_res.accounts,
+            post_res.commodities,
+            post_res.tags,
+            post_res.links,
+            post_res.payees,
+            post_res.narrations,
+        )
+        self._state = state
+        return state
+
+    def _resume_post_with_suffix_checkpoints(
         self,
-        prev,
+        prev_post,
         cp_idx,
         cp,
-        suffix_raw,
+        suffix_in,
         suffix_cp_dates,
-        entry_file,
-        file_order,
-        file_records,
-        load_errors,
-        parse_errors,
+        options_map,
+        post_ops,
     ):
-        """Resume from `cp` while also building fresh checkpoints across `suffix_cp_dates`."""
+        """Resume Stage 3 from `cp` while building fresh post checkpoints across `suffix_cp_dates`."""
         cp_date = cp.date
-        options_map = prev.options_map
-        plugins = prev.plugins
         num_cps = len(suffix_cp_dates)
+        base_input_prefix = cp.post_input_prefix_count
 
-        # Split suffix_raw into date-bounded chunks for booking.
-        chunks = []
-        chunk_start = 0
+        suffix_input_prefix_counts = {}
         c_idx = 0
-        for i, entry in enumerate(suffix_raw):
-            while c_idx < num_cps and entry.date >= suffix_cp_dates[c_idx]:
-                chunks.append((suffix_cp_dates[c_idx], suffix_raw[chunk_start:i]))
-                chunk_start = i
+        for i, e in enumerate(suffix_in):
+            while c_idx < num_cps and e.date >= suffix_cp_dates[c_idx]:
+                suffix_input_prefix_counts[suffix_cp_dates[c_idx]] = base_input_prefix + i
                 c_idx += 1
-        chunks.append((None, suffix_raw[chunk_start:]))
+        while c_idx < num_cps:
+            suffix_input_prefix_counts[suffix_cp_dates[c_idx]] = base_input_prefix + len(suffix_in)
+            c_idx += 1
 
-        # Step 1: Book chunks starting from cp.booking_balances.
-        booking_snap = cp.booking_balances
-        booked_entries = []
-        booking_errors_all = list(cp.booking_errors)
-        cp_booking = {}
-        for boundary_date, chunk in chunks:
-            if chunk:
-                cow_book = _CowInventoryMap(booking_snap)
-                booked_chunk, chunk_errs, cow_book = _book_chunk(
-                    chunk, options_map, prev.booking_methods, cow_book
-                )
-                booked_entries.extend(booked_chunk)
-                booking_errors_all.extend(chunk_errs)
-                if isinstance(cow_book, _CowInventoryMap):
-                    booking_snap = cow_book.commit_snapshot()
-                else:
-                    booking_snap = {
-                        k: v.__copy__()
-                        for k, v in cow_book.items()
-                        if v is not None and not v.is_empty()
-                    }
-            if boundary_date is not None:
-                cp_booking[boundary_date] = (booking_snap, list(booking_errors_all))
-
-        # Step 2: Run plugins on suffix_entries while snapshotting at suffix_cp_dates!
-        suffix_entries = booked_entries
-        all_plugin_errors = []
+        suffix_entries = suffix_in
+        post_op_errors = []
         suffix_straddling_pads = []
         cp_stage_states = {d: {} for d in suffix_cp_dates}
         cp_final_balances = {d: None for d in suffix_cp_dates}
-        all_price_occurrences = None
         final_post_snap = None
-        open_close_map = prev.open_close_map
-        children_map = prev.children_map
-        all_known_accounts = prev.all_known_accounts
-        extra_opened_in_suffix = False
-        verified_doc_entries = prev.document_entries
-        verified_doc_exists_snapshot = prev.document_exists_snapshot
+        open_close_map = prev_post.open_close_map
+        children_map = prev_post.children_map
+        all_known_accounts = prev_post.all_known_accounts
 
-        for step_idx, (plugin_name, plugin_config) in enumerate(plugins):
-            if plugin_name == "beancount.ops.documents":
-                if verified_doc_entries:
-                    doc_errs, verified_doc_exists_snapshot = (
-                        _verify_document_files_with_snapshot(
-                            verified_doc_entries, options_map
-                        )
-                    )
-                    all_plugin_errors.extend(doc_errs)
-                continue
-
-            elif plugin_name == "beancount.plugins.check_commodity":
-                if all_price_occurrences is None:
-                    all_price_occurrences = self._gather_all_price_occurrences(
-                        file_order, file_records
-                    )
-                prefix_occ = set(cp.stage_states[step_idx]["occurrences"])
-                c_idx = 0
-                for entry in suffix_entries:
-                    while c_idx < num_cps and entry.date >= suffix_cp_dates[c_idx]:
-                        cp_stage_states[suffix_cp_dates[c_idx]][step_idx] = {
-                            "occurrences": frozenset(prefix_occ),
-                        }
-                        c_idx += 1
-                    if isinstance(entry, Open):
-                        if entry.currencies:
-                            for cur in entry.currencies:
-                                prefix_occ.add((entry.account, cur))
-                    elif isinstance(entry, Transaction):
-                        for posting in entry.postings:
-                            if posting.units is not None:
-                                prefix_occ.add((posting.account, posting.units.currency))
-                            if posting.cost:
-                                prefix_occ.add((posting.account, posting.cost.currency))
-                            if posting.price:
-                                prefix_occ.add((posting.account, posting.price.currency))
-                    elif isinstance(entry, Balance):
-                        prefix_occ.add((entry.account, entry.amount.currency))
-                while c_idx < num_cps:
-                    cp_stage_states[suffix_cp_dates[c_idx]][step_idx] = {
-                        "occurrences": frozenset(prefix_occ),
-                    }
-                    c_idx += 1
-                cc_errors = _eval_check_commodity(
-                    prefix_occ | all_price_occurrences,
-                    prev.declared_commodities,
-                    plugin_config,
-                )
-                all_plugin_errors.extend(cc_errors)
-
-            elif plugin_name == "fava_plugins.split_income":
-                st = cp.stage_states[step_idx]
-                opened_net = set(st["opened_net"])
-                si_errors = list(st["errors"])
-                si_mod = importlib.import_module(plugin_name)
-                new_entries_all = []
-                c_idx = 0
-                chunk_start = 0
-                for i, entry in enumerate(suffix_entries):
-                    while c_idx < num_cps and entry.date >= suffix_cp_dates[c_idx]:
-                        sub = suffix_entries[chunk_start:i]
-                        if sub:
-                            sub_out, sub_errs = _call_split_income(si_mod, 
-                                sub, options_map, plugin_config or ""
-                            )
-                            filtered = []
-                            for se in sub_out:
-                                if (
-                                    isinstance(se, Open)
-                                    and se.meta
-                                    and se.meta.get("filename") == "<split_income>"
-                                ):
-                                    if se.account in opened_net:
-                                        continue
-                                    opened_net.add(se.account)
-                                    extra_opened_in_suffix = True
-                                filtered.append(se)
-                            if len(filtered) != len(sub):
-                                filtered.sort(key=data.entry_sortkey)
-                            new_entries_all.extend(filtered)
-                            si_errors.extend(sub_errs)
-                        cp_stage_states[suffix_cp_dates[c_idx]][step_idx] = {
-                            "opened_net": frozenset(opened_net),
-                            "errors": list(si_errors),
-                        }
-                        chunk_start = i
-                        c_idx += 1
-                tail_sub = suffix_entries[chunk_start:]
-                if tail_sub:
-                    sub_out, sub_errs = _call_split_income(si_mod, 
-                        tail_sub, options_map, plugin_config or ""
-                    )
-                    filtered = []
-                    for se in sub_out:
-                        if (
-                            isinstance(se, Open)
-                            and se.meta
-                            and se.meta.get("filename") == "<split_income>"
-                        ):
-                            if se.account in opened_net:
-                                continue
-                            opened_net.add(se.account)
-                            extra_opened_in_suffix = True
-                        filtered.append(se)
-                    if len(filtered) != len(tail_sub):
-                        filtered.sort(key=data.entry_sortkey)
-                    new_entries_all.extend(filtered)
-                    si_errors.extend(sub_errs)
-                while c_idx < num_cps:
-                    cp_stage_states[suffix_cp_dates[c_idx]][step_idx] = {
-                        "opened_net": frozenset(opened_net),
-                        "errors": list(si_errors),
-                    }
-                    c_idx += 1
-                suffix_entries = new_entries_all
-                all_plugin_errors.extend(si_errors)
-
-            elif plugin_name == "fengkx_beancount_plugins.check_non_negative":
-                st = cp.stage_states[step_idx]
-                monitored = st["monitored"]
-                cnn_errors = list(st["errors"])
-                if monitored:
-                    pre_st = cp.stage_states.get((step_idx, "pre_pad"))
-                    pre_cnn_snap = pre_st["pre_pad_balances"] if pre_st else cp.booking_balances
-                    padded_suffix, _, cnn_pad_meta = _run_pad_suffix(
-                        suffix_entries,
-                        options_map,
-                        pre_cnn_snap,
-                        st.get("pad_running_balances"),
-                        all_known_accounts,
-                        known_children_map=children_map,
-                        cp_dates=suffix_cp_dates,
-                    )
-                    suffix_straddling_pads.extend(cnn_pad_meta.get("straddling", ()))
-                    cnn_pad_running_snaps = cnn_pad_meta.get("pad_running_snaps") or {}
-
-                    pre_cnn_cow = _CowInventoryMap(pre_cnn_snap)
-                    c_idx_p = 0
-                    for e in suffix_entries:
-                        while c_idx_p < num_cps and e.date >= suffix_cp_dates[c_idx_p]:
-                            if pre_cnn_cow._owned:
-                                pre_cnn_snap = pre_cnn_cow.commit_snapshot()
-                                pre_cnn_cow = _CowInventoryMap(pre_cnn_snap)
-                            cp_stage_states[suffix_cp_dates[c_idx_p]][(step_idx, "pre_pad")] = {
-                                "pre_pad_balances": pre_cnn_snap,
-                            }
-                            c_idx_p += 1
-                        if isinstance(e, Transaction):
-                            for p in e.postings:
-                                pre_cnn_cow[p.account].add_position(p)
-                    if pre_cnn_cow._owned:
-                        pre_cnn_snap = pre_cnn_cow.commit_snapshot()
-                    while c_idx_p < num_cps:
-                        cp_stage_states[suffix_cp_dates[c_idx_p]][(step_idx, "pre_pad")] = {
-                            "pre_pad_balances": pre_cnn_snap,
-                        }
-                        c_idx_p += 1
-
-                    cnn_snap = st["balances"]
-                    c_idx = 0
-                    chunk_start = 0
-                    for i, e in enumerate(padded_suffix):
-                        while c_idx < num_cps and e.date >= suffix_cp_dates[c_idx]:
-                            sub = padded_suffix[chunk_start:i]
-                            if sub:
-                                cnn_cow = _CowInventoryMap(cnn_snap)
-                                cnn_errors.extend(
-                                    _run_check_non_negative_chunk(sub, monitored, cnn_cow)
-                                )
-                                cnn_snap = cnn_cow.commit_snapshot()
-                            d_cp = suffix_cp_dates[c_idx]
-                            cp_stage_states[d_cp][step_idx] = {
-                                "monitored": monitored,
-                                "balances": cnn_snap,
-                                "errors": list(cnn_errors),
-                                "pad_running_balances": cnn_pad_running_snaps.get(d_cp, {}),
-                            }
-                            chunk_start = i
-                            c_idx += 1
-                    tail_sub = padded_suffix[chunk_start:]
-                    if tail_sub:
-                        cnn_cow = _CowInventoryMap(cnn_snap)
-                        cnn_errors.extend(
-                            _run_check_non_negative_chunk(tail_sub, monitored, cnn_cow)
-                        )
-                        cnn_snap = cnn_cow.commit_snapshot()
-                    while c_idx < num_cps:
-                        d_cp = suffix_cp_dates[c_idx]
-                        cp_stage_states[d_cp][step_idx] = {
-                            "monitored": monitored,
-                            "balances": cnn_snap,
-                            "errors": list(cnn_errors),
-                            "pad_running_balances": cnn_pad_running_snaps.get(d_cp, {}),
-                        }
-                        c_idx += 1
-                else:
-                    for d in suffix_cp_dates:
-                        cp_stage_states[d][step_idx] = {
-                            "monitored": monitored,
-                            "balances": {},
-                            "errors": list(cnn_errors),
-                            "pad_running_balances": {},
-                        }
-                all_plugin_errors.extend(cnn_errors)
-
-            elif plugin_name == "beancount.ops.pad":
+        for step_idx, (plugin_name, _plugin_config) in enumerate(post_ops):
+            if plugin_name == "beancount.ops.pad":
                 st = cp.stage_states[step_idx]
                 pre_pad_snap = st["pre_pad_balances"]
                 pre_pad_cow = _CowInventoryMap(pre_pad_snap)
@@ -3872,7 +3671,7 @@ class IncrementalLedgerEngine:
                     }
                     c_idx += 1
                 suffix_entries = padded_suffix
-                all_plugin_errors.extend(pad_errors)
+                post_op_errors.extend(pad_errors)
 
             elif plugin_name == "beancount.ops.balance":
                 st = cp.stage_states[step_idx]
@@ -3886,11 +3685,6 @@ class IncrementalLedgerEngine:
                     elif isinstance(e, (Balance, Open)):
                         if e.account not in all_known_accounts:
                             suffix_new_accounts.add(e.account)
-                if extra_opened_in_suffix:
-                    open_close_map = dict(open_close_map)
-                    for e in suffix_entries:
-                        if isinstance(e, Open) and e.account not in open_close_map:
-                            open_close_map[e.account] = (e, None)
                 if suffix_new_accounts:
                     all_known_accounts = all_known_accounts | frozenset(suffix_new_accounts)
                     children_map = _build_children_map(all_known_accounts)
@@ -3936,7 +3730,7 @@ class IncrementalLedgerEngine:
                     cp_final_balances[d_cp] = bal_snap
                     c_idx += 1
                 suffix_entries = new_entries_all
-                all_plugin_errors.extend(bal_errors)
+                post_op_errors.extend(bal_errors)
                 final_post_snap = bal_snap
 
         if final_post_snap is None:
@@ -3960,7 +3754,6 @@ class IncrementalLedgerEngine:
                 c_idx += 1
             final_post_snap = final_snap
 
-        # Step 3: Validation + summary + checkpoint construction across suffix_cp_dates!
         active_set = set(cp.active_accounts)
         opened_accounts = set(cp.opened_accounts)
         active_error_pairs_all = list(cp.active_error_pairs)
@@ -4017,7 +3810,7 @@ class IncrementalLedgerEngine:
                 _validate_active_accounts_chunk(sub, active_set, opened_accounts)
             )
             currency_errors_all.extend(
-                _validate_currency_constraints_chunk(sub, prev.open_currencies_map)
+                _validate_currency_constraints_chunk(sub, prev_post.open_currencies_map)
             )
             dup_balance_errors_all.extend(
                 _validate_duplicate_balances_chunk(sub, dup_balance_seen)
@@ -4125,22 +3918,20 @@ class IncrementalLedgerEngine:
         chunk_start = 0
 
         def _make_suffix_cp(d_cp, local_i):
-            b_bals, b_errs = cp_booking[d_cp]
             f_bals = cp_final_balances[d_cp]
             own_cost_c, total_cost_c, fmt_accounts_c, fmt_pads_c = _advance_cost_and_fmt(
                 f_bals
             )
             unfulfilled_pads = {}
-            for _st_key, st_val in cp_stage_states[d_cp].items():
+            for st_val in cp_stage_states[d_cp].values():
                 if isinstance(st_val, dict) and "active_pads" in st_val:
                     for acct, (pdate, lots) in st_val["active_pads"].items():
                         prev_ap = unfulfilled_pads.get(acct)
                         if prev_ap is None or pdate < prev_ap[0]:
                             unfulfilled_pads[acct] = (pdate, lots)
-            return _Checkpoint(
+            return _PostCheckpoint(
                 date=d_cp,
-                booking_balances=b_bals,
-                booking_errors=b_errs,
+                post_input_prefix_count=suffix_input_prefix_counts[d_cp],
                 stage_states=cp_stage_states[d_cp],
                 final_balances=f_bals,
                 own_cost_by_account=own_cost_c,
@@ -4194,66 +3985,42 @@ class IncrementalLedgerEngine:
         active_errors = _finalize_active_account_errors(
             active_error_pairs_all, opened_accounts
         )
-        all_errors = (
-            parse_errors
-            + booking_errors_all
-            + all_plugin_errors
-            + prev.static_validation_errors
+        validation_errors = (
+            prev_post.static_validation_errors
             + active_errors
             + currency_errors_all
             + dup_balance_errors_all
             + txn_balance_errors_all
         )
 
-        prefix_entries = prev.final_entries[: base_prefix_count]
+        prefix_entries = prev_post.final_entries[:base_prefix_count]
         final_entries = prefix_entries + suffix_entries
+        all_checkpoints = prev_post.checkpoints[: cp_idx + 1] + new_checkpoints
 
-        all_checkpoints = prev.checkpoints[: cp_idx + 1] + new_checkpoints
-        state = _LedgerState()
-        state.entry_file = entry_file
-        state.file_order = file_order
-        state.file_versions = tuple(file_records[fn].version for fn in file_order)
-        state.file_records = file_records
-        state.load_errors = load_errors
-        state.options_map = options_map
-        state.plugins = plugins
-        state.all_plugins_incremental = True
-        state.booking_methods = prev.booking_methods
-        state.declared_commodities = prev.declared_commodities
-        state.open_close_map = open_close_map
-        state.open_currencies_map = prev.open_currencies_map
-        state.children_map = children_map
-        state.all_known_accounts = all_known_accounts
-        state.static_validation_errors = prev.static_validation_errors
-        state.document_entries = verified_doc_entries
-        state.document_exists_snapshot = verified_doc_exists_snapshot
-        state.booking_errors_count = len(booking_errors_all)
-        state.checkpoints = all_checkpoints
-        state.checkpoint_dates = [c.date for c in all_checkpoints]
-        state.final_entries = final_entries
-        state.final_errors = all_errors
-        state.final_options = options_map
-        state.non_price_straddling_pads = tuple(
-            item for item in prev.non_price_straddling_pads if item[0] < cp_date
+        res = _PostResult()
+        res.final_entries = final_entries
+        res.post_op_errors = post_op_errors
+        res.validation_errors = validation_errors
+        res.static_validation_errors = prev_post.static_validation_errors
+        res.open_close_map = open_close_map
+        res.open_currencies_map = prev_post.open_currencies_map
+        res.children_map = children_map
+        res.all_known_accounts = all_known_accounts
+        res.non_price_straddling_pads = tuple(
+            item for item in prev_post.non_price_straddling_pads if item[0] < cp_date
         ) + tuple(suffix_straddling_pads)
-
-        self._populate_outputs_prebuilt(
-            state,
-            entry_file,
-            file_order,
-            file_records,
-            all_errors,
-            flags_all,
-            pad_output,
-            accounts,
-            commodities_all,
-            tags_all,
-            links_all,
-            payees_all,
-            narrations_all,
-        )
-        self._state = state
-        return state
+        res.checkpoints = all_checkpoints
+        res.checkpoint_dates = [c.date for c in all_checkpoints]
+        res.accounts = accounts
+        res.pad_output = pad_output
+        res.flags = flags_all
+        res.commodities = commodities_all
+        res.tags = tags_all
+        res.links = links_all
+        res.payees = payees_all
+        res.narrations = narrations_all
+        res.post_options_fingerprint = prev_post.post_options_fingerprint
+        return res
 
     def _format_error_list(self, errors, entries, file_order, file_records, entry_file):
         has_check_commodity_error = any(
@@ -4427,57 +4194,80 @@ class IncrementalLedgerEngine:
             "pads": pad_output,
         }
 
-    def evaluate(self, file, payee_narration=False, mode="full"):
-        if not self._is_enabled():
-            return None
+    def _evaluate_state(self, file):
+        """Resolve and evaluate ledger state, pausing cyclic GC during transient allocations.
 
-        encrypted_found, file_order, file_records, load_errors = self._resolve_files(file)
-        if encrypted_found:
-            return None
-
-        file_versions = tuple(file_records[fn].version for fn in file_order)
-        prev = self._state
-
-        # Fast path 0: zero files changed -> instant cache hit!
-        if self._can_reuse_identical(prev, file, file_order, file_versions, load_errors):
-            if mode == "diagnostics":
-                return prev.diag_output_cache
-            return prev.full_output_cache[bool(payee_narration)]
-
-        # Check incremental eligibility
-        can_inc, dirty_date, price_only = self._compute_file_diff(
-            prev, file_order, file_records
-        )
-        state = None
+        Beancount AST/inventory snapshots contain hundreds of thousands of long-lived
+        non-cyclic dicts/tuples; pausing cyclic GC while building transient plugin/clone
+        batches avoids hundreds of redundant gen0-gen2 GC scans while CPython refcounting
+        still immediately reclaims all temporary objects.
+        """
+        gc_was_enabled = gc.isenabled()
+        if gc_was_enabled:
+            gc.disable()
         try:
+            encrypted_found, file_order, file_records, load_errors = (
+                self._resolve_files(file)
+            )
+            if encrypted_found:
+                return None
+
+            file_versions = tuple(file_records[fn].version for fn in file_order)
+            prev = self._state
+
+            # Fast path 0: zero files changed -> instant cache hit!
+            if self._can_reuse_identical(
+                prev, file, file_order, file_versions, load_errors
+            ):
+                return prev
+
+            # Check incremental eligibility
+            can_inc, dirty_date, price_only = self._compute_file_diff(
+                prev, file_order, file_records
+            )
+            state = None
             if can_inc:
-                if price_only:
+                if prev.pipeline_mode == "two_stage":
+                    state = self._resume_two_stage(
+                        prev,
+                        dirty_date,
+                        price_only,
+                        file,
+                        file_order,
+                        file_records,
+                        load_errors,
+                    )
+                elif price_only:
                     state = self._resume_price_or_comment_only(
                         prev, file, file_order, file_records, load_errors
                     )
                 else:
-                    cp_idx, cp = self._select_safe_checkpoint(
-                        prev, dirty_date, file_order, file_records
+                    state = self._resume_builtin_only(
+                        prev,
+                        dirty_date,
+                        file,
+                        file_order,
+                        file_records,
+                        load_errors,
                     )
-                    if cp is not None:
-                        state = self._resume_from_checkpoint(
-                            prev,
-                            cp_idx,
-                            cp,
-                            dirty_date,
-                            file,
-                            file_order,
-                            file_records,
-                            load_errors,
-                        )
 
             if state is None:
                 state = self._build_full(file, file_order, file_records, load_errors)
                 if state is None:
                     self._state = None
                     return None
-        except _PluginFallbackError:
-            self._state = None
+
+            return state
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+
+    def evaluate(self, file, payee_narration=False, mode="full"):
+        if not self._is_enabled():
+            return None
+
+        state = self._evaluate_state(file)
+        if state is None:
             return None
 
         if mode == "diagnostics":
@@ -4490,55 +4280,9 @@ class IncrementalLedgerEngine:
         if not self._is_enabled():
             return None, False
 
-        encrypted_found, file_order, file_records, load_errors = self._resolve_files(
-            entry_file
-        )
-        if encrypted_found:
+        state = self._evaluate_state(entry_file)
+        if state is None:
             return None, False
-
-        file_versions = tuple(file_records[fn].version for fn in file_order)
-        prev = self._state
-        if not self._can_reuse_identical(
-            prev, entry_file, file_order, file_versions, load_errors
-        ):
-            # Re-evaluate using our incremental engine!
-            can_inc, dirty_date, price_only = self._compute_file_diff(
-                prev, file_order, file_records
-            )
-            state = None
-            try:
-                if can_inc:
-                    if price_only:
-                        state = self._resume_price_or_comment_only(
-                            prev, entry_file, file_order, file_records, load_errors
-                        )
-                    else:
-                        cp_idx, cp = self._select_safe_checkpoint(
-                            prev, dirty_date, file_order, file_records
-                        )
-                        if cp is not None:
-                            state = self._resume_from_checkpoint(
-                                prev,
-                                cp_idx,
-                                cp,
-                                dirty_date,
-                                entry_file,
-                                file_order,
-                                file_records,
-                                load_errors,
-                            )
-                if state is None:
-                    state = self._build_full(
-                        entry_file, file_order, file_records, load_errors
-                    )
-                    if state is None:
-                        self._state = None
-                        return None, False
-            except _PluginFallbackError:
-                self._state = None
-                return None, False
-        else:
-            state = prev
 
         # Build lazy O(1) transaction index by (normpath(filename), lineno)
         if state.txn_index is None:
