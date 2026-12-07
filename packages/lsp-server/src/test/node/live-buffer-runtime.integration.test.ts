@@ -609,13 +609,16 @@ from beancount import loader
 # Custom plugin that exercises every hostile mutation pattern:
 # 1) in-place entry.meta mutation
 # 2) in-place entry.postings mutation + posting.meta mutation
-# 3) in-place outer entries.append(...) out of chronological order
-# 4) copy.deepcopy(entry)
+# 3) in-place Open.currencies mutation (must NOT leak into tracked cache OR parse cache!)
+# 4) in-place Custom.values mutation
+# 5) in-place outer entries.append(...) out of chronological order
+# 6) copy.deepcopy(entry)
 # Toggleable via marker file so we verify mutations roll back cleanly and never leak!
 plugin_code = """
 import copy, datetime, os
 from decimal import Decimal
 from beancount.core import data, amount
+from beancount.parser import grammar
 
 __plugins__ = ["mutating_plugin"]
 
@@ -624,7 +627,17 @@ def mutating_plugin(entries, options_map):
     should_mutate = os.path.exists(marker)
     errors = []
     for e in list(entries):
-        if isinstance(e, data.Transaction) and e.narration == "seed":
+        if isinstance(e, data.Open) and e.account == "Assets:Cash":
+            assert list(e.currencies) == ["USD"], f"Leaked Open.currencies: {e.currencies}"
+            cloned_open = copy.deepcopy(e)
+            assert type(cloned_open.currencies) is list
+            if should_mutate:
+                e.currencies.append("EUR")
+        elif isinstance(e, data.Custom) and e.type == "budget":
+            assert len(e.values) == 1, f"Leaked Custom.values: {e.values}"
+            if should_mutate:
+                e.values.append(grammar.ValueType("mutated-custom", str))
+        elif isinstance(e, data.Transaction) and e.narration == "seed":
             # Verify prior run's mutation never leaked into cached entry!
             assert "injected_by_plugin" not in e.meta, f"Leaked meta: {e.meta}"
             assert len(e.postings) == 2, f"Leaked postings: {e.postings}"
@@ -673,6 +686,7 @@ main_content = '\\n'.join([
     '2020-01-01 open Expenses:Food USD',
     '2020-01-01 open Expenses:Fee USD',
     '2020-01-01 open Equity:Opening USD',
+    '2020-01-01 custom "budget" "food"',
     'include "txns.bean"',
     '',
 ])
@@ -743,14 +757,18 @@ beancheck.install_incremental_parse_cache(stat_validate=True)
 r1 = beancheck.run_beancheck(main_path, mode="full")
 s1 = run_stock()
 
-# Run 2 (incremental tail edit, still mutating): cached seed must be clean before plugin runs again
+# Run 1b (repeat with identical files, still mutating): Open.currencies must NOT accumulate duplicates!
+r1b = beancheck.run_beancheck(main_path, mode="full")
+
+# Run 2 (incremental tail edit, still mutating): cached seed/Open/Custom must be clean before plugin runs again
 with open(txns_path, "w", encoding="utf-8") as fh:
     fh.write(make_txns("6.00"))
 beancheck.invalidate_incremental_parse_cache([txns_path])
 r2 = beancheck.run_beancheck(main_path, mode="full")
 s2 = run_stock()
 
-# Run 3 (remove marker -> plugin stops mutating): balance on 2020-01-04 is now 100.00 USD != 97.00 USD!
+# Run 3 (remove marker -> plugin stops mutating): balance on 2020-01-04 is now 100.00 USD != 97.00 USD,
+# and Assets:Cash currencies returns to ["USD"]!
 os.remove(marker_path)
 with open(txns_path, "w", encoding="utf-8") as fh:
     fh.write(make_txns("7.00"))
@@ -758,10 +776,18 @@ beancheck.invalidate_incremental_parse_cache([txns_path])
 r3 = beancheck.run_beancheck(main_path, mode="full")
 s3 = run_stock()
 
+# Directly inspect _incremental_parse_cache to ensure raw parsed Open.currencies and Custom.values were never mutated
+main_norm = os.path.normcase(os.path.abspath(main_path))
+cached_main_entries = beancheck._incremental_parse_cache[(main_norm, None)].raw_result[0]
+raw_cash_open = next(e for e in cached_main_entries if isinstance(e, beancheck.Open) and e.account == "Assets:Cash")
+raw_budget_custom = next(e for e in cached_main_entries if isinstance(e, beancheck.Custom) and e.type == "budget")
+
 print(json.dumps({
     "r1_parity": norm(r1) == norm(s1) and len(r1["errors"]) == 0,
+    "r1b_parity": norm(r1b) == norm(s1) and r1b["general"]["accounts"]["Assets:Cash"]["currencies"] == ["USD", "EUR"],
     "r2_parity": norm(r2) == norm(s2) and len(r2["errors"]) == 0,
-    "r3_parity": norm(r3) == norm(s3) and len(r3["errors"]) == 1,
+    "r3_parity": norm(r3) == norm(s3) and len(r3["errors"]) == 1 and r3["general"]["accounts"]["Assets:Cash"]["currencies"] == ["USD"],
+    "parse_cache_clean": raw_cash_open.currencies == ["USD"] and len(raw_budget_custom.values) == 1,
     "pipeline_mode": beancheck._engine._state.pipeline_mode,
 }))
 `;
@@ -777,8 +803,10 @@ print(json.dumps({
 			const res = JSON.parse(stdout) as Record<string, unknown>;
 			expect(res).toEqual({
 				r1_parity: true,
+				r1b_parity: true,
 				r2_parity: true,
 				r3_parity: true,
+				parse_cache_clean: true,
 				pipeline_mode: 'two_stage',
 			});
 		} finally {

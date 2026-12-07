@@ -105,7 +105,7 @@
 
 - **Stage 1（`_BookingCheckpoint`）**：只保存 `booking` 阶段的账户库存快照与错误前缀。尾部编辑时仅对 `date >= cp.date` 的后缀条目调用原生 `booking_full._book`。
 - **Stage 2（`_run_stage2_tracked` + `_run_user_plugins_native`，仅 `two_stage` 模式）**：
-  - **零克隆写时追踪（`_TrackedDict` / `_TrackedPostingsList` / `_PluginInputList`）**：为缓存条目中的 `meta`、`postings` 与 `posting.meta` 包装零读开销的追踪子类（读操作 100% 走 CPython 原生 C 路径），并与 `tracked_prices` 维护预归并列表 `tracked_merged_entries`（尾部编辑仅二分切分并重排最后几十条，避免每次克隆/合并 5.5 万条条目）；
+  - **零克隆写时追踪（`_TrackedDict` / `_TrackedList` / `_PluginInputList`）**：为缓存条目中的 `meta`、`postings`、`posting.meta` 与 `Open.currencies` 包装零读开销的追踪子类（读操作 100% 走 CPython 原生 C 路径），对其他任意包含可变容器字段的条目（如 `Custom.values` 或含嵌套容器的 `meta`）自动标记 `always_clone` 在入参前深克隆，并与 `tracked_prices` 维护预归并列表 `tracked_merged_entries`（尾部编辑仅二分切分并重排最后几十条，避免每次克隆/合并 5.5 万条条目）；
   - 仅在某个用户插件真正原地修改了条目容器时，将受污染条目剥离克隆给 Stage 3 并在 `finally` 中把缓存精准回滚至原状（对 `Custom` 或含嵌套可变值的元数据则直接按位深拷贝隔离；对 `copy.copy`/`copy.deepcopy` 自动返回原生 `dict`/`list`）；
   - 完全复用 Beancount 原生 `loader.run_transformations` 语义（含 `pythonpath` 注入、`ImportError`/`Exception` 转为 `LoadError`），且若插件未改动外层列表与 `meta` 则跳过冗余的 5.5 万条 `entries.sort`。
 - **Stage 3（`_PostCheckpoint`，`builtin_only` 与 `two_stage` 共用）**：

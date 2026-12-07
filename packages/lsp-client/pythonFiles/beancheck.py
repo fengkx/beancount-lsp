@@ -273,7 +273,7 @@ def _clone_parsed_entry(entry):
     t = type(entry)
     if t is Transaction:
         meta = entry.meta
-        new_meta = meta.copy() if isinstance(meta, dict) else meta
+        new_meta = dict(meta) if isinstance(meta, dict) else meta
         postings = entry.postings
         if postings:
             new_postings = [
@@ -283,33 +283,61 @@ def _clone_parsed_entry(entry):
                     p.cost,
                     p.price,
                     p.flag,
-                    p.meta.copy() if isinstance(p.meta, dict) else p.meta,
+                    dict(p.meta) if isinstance(p.meta, dict) else p.meta,
                 )
                 for p in postings
             ]
         else:
             new_postings = []
+        tags = set(entry.tags) if isinstance(entry.tags, set) else entry.tags
+        links = set(entry.links) if isinstance(entry.links, set) else entry.links
         return Transaction(
             new_meta,
             entry.date,
             entry.flag,
             entry.payee,
             entry.narration,
-            entry.tags,
-            entry.links,
+            tags,
+            links,
             new_postings,
         )
     if t is Price:
         meta = entry.meta
         return Price(
-            meta.copy() if isinstance(meta, dict) else meta,
+            dict(meta) if isinstance(meta, dict) else meta,
             entry.date,
             entry.currency,
             entry.amount,
         )
+    if t is Open:
+        meta = entry.meta
+        currencies = entry.currencies
+        return Open(
+            dict(meta) if isinstance(meta, dict) else meta,
+            entry.date,
+            entry.account,
+            list(currencies) if isinstance(currencies, list) else currencies,
+            entry.booking,
+        )
+    if t is Custom:
+        return copy.deepcopy(entry)
+    fields = getattr(entry, "_fields", None)
+    if fields is not None and hasattr(entry, "_replace"):
+        replacements = {}
+        for field_name, val in zip(fields, entry):
+            if isinstance(val, dict):
+                if type(val).__name__ != "ImmutableDictWithDefault":
+                    replacements[field_name] = dict(val)
+            elif isinstance(val, list):
+                replacements[field_name] = list(val)
+            elif isinstance(val, set):
+                replacements[field_name] = set(val)
+        if replacements:
+            return entry._replace(**replacements)
+        return entry
     meta = getattr(entry, "meta", None)
     if isinstance(meta, dict):
-        return entry._replace(meta=meta.copy())
+        return entry._replace(meta=dict(meta))
     return entry
 
 
@@ -834,7 +862,7 @@ class _TrackedDict(dict):
         return res
 
 
-class _TrackedPostingsList(list):
+class _TrackedList(list):
     """List subclass with zero read overhead that records first in-place write during Stage 2."""
 
     __slots__ = ("_tracker", "_orig")
@@ -986,23 +1014,36 @@ class _PluginInputList(list):
 _MUTABLE_META_TYPES = (dict, list, set)
 
 
+def _is_mutable_container(v):
+    if isinstance(v, _MUTABLE_META_TYPES):
+        # Beancount attaches an immutable dict subclass (`ImmutableDictWithDefault`)
+        # under Transaction.meta['__tolerances__']; it cannot be mutated in place.
+        if type(v).__name__ == "ImmutableDictWithDefault":
+            return False
+        return True
+    return False
+
+
 def _dict_has_mutable_value(d):
     for v in d.values():
-        if isinstance(v, _MUTABLE_META_TYPES):
-            # Beancount attaches an immutable dict subclass (`ImmutableDictWithDefault`)
-            # under Transaction.meta['__tolerances__']; it cannot be mutated in place.
-            if type(v).__name__ == "ImmutableDictWithDefault":
-                continue
+        if _is_mutable_container(v):
+            return True
+    return False
+
+
+def _list_has_mutable_value(seq):
+    for v in seq:
+        if _is_mutable_container(v):
             return True
     return False
 
 
 def _wrap_tracked_entry(entry, tracker):
-    """Wrap entry's mutable containers (meta, postings, posting.meta) for write tracking.
+    """Wrap entry's mutable containers (meta, postings, posting.meta, Open.currencies) for write tracking.
 
     Returns (wrapped_entry, always_clone) where always_clone is True if the entry
-    contains nested mutable containers (e.g. Custom.values or dict/list in meta)
-    that cannot be tracked at the top level.
+    contains any untracked mutable container (e.g. Custom.values, dict/list in meta,
+    or a mutable non-meta field on another directive) so Stage 2 defensively clones it.
     """
     t = type(entry)
     meta = entry.meta
@@ -1014,6 +1055,8 @@ def _wrap_tracked_entry(entry, tracker):
         return entry, False
 
     if t is Transaction:
+        if isinstance(entry.tags, set) or isinstance(entry.links, set):
+            return entry, True
         if isinstance(meta, dict):
             if _dict_has_mutable_value(meta):
                 return entry, True
@@ -1022,7 +1065,7 @@ def _wrap_tracked_entry(entry, tracker):
             new_meta = meta
         postings = entry.postings
         if postings:
-            new_postings = _TrackedPostingsList((), tracker)
+            new_postings = _TrackedList((), tracker)
             append = list.append
             for p in postings:
                 pm = p.meta
@@ -1035,7 +1078,7 @@ def _wrap_tracked_entry(entry, tracker):
                     Posting(p.account, p.units, p.cost, p.price, p.flag, pm),
                 )
         else:
-            new_postings = _TrackedPostingsList((), tracker)
+            new_postings = _TrackedList((), tracker)
         return (
             Transaction(
                 new_meta,
@@ -1050,14 +1093,44 @@ def _wrap_tracked_entry(entry, tracker):
             False,
         )
 
+    if t is Open:
+        if isinstance(meta, dict):
+            if _dict_has_mutable_value(meta):
+                return entry, True
+            new_meta = _TrackedDict(meta, tracker)
+        else:
+            new_meta = meta
+        currencies = entry.currencies
+        if isinstance(currencies, list):
+            if _list_has_mutable_value(currencies):
+                return entry, True
+            new_currencies = _TrackedList(currencies, tracker)
+        elif _is_mutable_container(currencies):
+            return entry, True
+        else:
+            new_currencies = currencies
+        return (
+            Open(new_meta, entry.date, entry.account, new_currencies, entry.booking),
+            False,
+        )
+
     if t is Custom:
         return entry, True
+
+    fields = getattr(entry, "_fields", None)
+    if fields is None or not hasattr(entry, "_replace"):
+        return entry, True
+
+    for field_name, val in zip(fields, entry):
+        if field_name == "meta":
+            continue
+        if _is_mutable_container(val):
+            return entry, True
 
     if isinstance(meta, dict):
         if _dict_has_mutable_value(meta):
             return entry, True
-        if hasattr(entry, "_replace"):
-            return entry._replace(meta=_TrackedDict(meta, tracker)), False
+        return entry._replace(meta=_TrackedDict(meta, tracker)), False
     return entry, False
 
 
@@ -1080,6 +1153,19 @@ def _clone_entry_deep_mutable(entry):
                     p.flag,
                     copy.deepcopy(p.meta),
                 )
+    elif t is Open and isinstance(cloned.currencies, list) and _list_has_mutable_value(cloned.currencies):
+        cloned = cloned._replace(currencies=copy.deepcopy(cloned.currencies))
+    elif t not in (Transaction, Price, Open):
+        fields = getattr(cloned, "_fields", None)
+        if fields is not None and hasattr(cloned, "_replace"):
+            deep_replacements = {}
+            for field_name, val in zip(fields, cloned):
+                if field_name == "meta":
+                    continue
+                if _is_mutable_container(val):
+                    deep_replacements[field_name] = copy.deepcopy(val)
+            if deep_replacements:
+                cloned = cloned._replace(**deep_replacements)
     return cloned
 
 
@@ -1155,15 +1241,34 @@ def _run_user_plugins_native(entries, options_map, middle_plugins, tracker=None)
 
 
 def _entry_needs_always_clone(entry):
-    """True if entry was left unwrapped because it has nested mutable containers."""
+    """True if entry was left unwrapped because it has untracked or nested mutable containers."""
     t = type(entry)
     if t is Custom:
         return True
-    meta = entry.meta
+    meta = getattr(entry, "meta", None)
     if isinstance(meta, dict) and not isinstance(meta, _TrackedDict):
         return True
-    if t is Transaction and not isinstance(entry.postings, _TrackedPostingsList):
+    if t is Transaction:
+        return (
+            not isinstance(entry.postings, _TrackedList)
+            or isinstance(entry.tags, set)
+            or isinstance(entry.links, set)
+        )
+    if t is Price:
+        return False
+    if t is Open:
+        currencies = entry.currencies
+        if isinstance(currencies, list):
+            return not isinstance(currencies, _TrackedList)
+        return _is_mutable_container(currencies)
+    fields = getattr(entry, "_fields", None)
+    if fields is None:
         return True
+    for field_name, val in zip(fields, entry):
+        if field_name == "meta":
+            continue
+        if _is_mutable_container(val):
+            return True
     return False
 
 
@@ -1213,18 +1318,23 @@ def _run_stage2_tracked(
         if tracker.log:
             dirty_container_ids = {id(obj) for obj in tracker.log}
             for i, e in enumerate(post_plugin_entries):
+                t = type(e)
                 is_dirty = id(e.meta) in dirty_container_ids
-                if not is_dirty and type(e) is Transaction:
-                    ps = e.postings
-                    if id(ps) in dirty_container_ids:
-                        is_dirty = True
-                    else:
-                        for p in ps:
-                            if id(p.meta) in dirty_container_ids:
-                                is_dirty = True
-                                break
+                if not is_dirty:
+                    if t is Transaction:
+                        ps = e.postings
+                        if id(ps) in dirty_container_ids:
+                            is_dirty = True
+                        else:
+                            for p in ps:
+                                if id(p.meta) in dirty_container_ids:
+                                    is_dirty = True
+                                    break
+                    elif t is Open:
+                        if id(e.currencies) in dirty_container_ids:
+                            is_dirty = True
                 if is_dirty:
-                    post_plugin_entries[i] = _clone_parsed_entry(e)
+                    post_plugin_entries[i] = _clone_entry_deep_mutable(e)
             tracker.restore_all()
     except BaseException:
         tracker.end()
@@ -2171,8 +2281,15 @@ def _cost_equal_exact(a, b):
 def _value_equal_exact(a, b):
     if a is b:
         return True
-    if type(a) is not type(b):
-        return False
+    ta = type(a)
+    tb = type(b)
+    if ta is not tb:
+        # Treat _TrackedDict/dict and _TrackedList/list as equivalent container types.
+        if not (
+            (isinstance(a, dict) and isinstance(b, dict))
+            or (isinstance(a, list) and isinstance(b, list))
+        ):
+            return False
     if isinstance(a, Decimal):
         return a.as_tuple() == b.as_tuple()
     if isinstance(a, amount_mod.Amount):
