@@ -165,4 +165,43 @@ describe('browser workspace file synchronization', () => {
 		expect(file(workers[0]!, 'trip_jp.bean')).toBe('');
 		expect(workers[0]!.beancheck.mock.calls.length).toBeGreaterThan(checksBefore);
 	});
+
+	it('evaluates diagnostics and balances together in a single full worker call per edit', async () => {
+		const fixture = setup();
+		const manager = await fixture.manager('file:///one');
+		const worker = workers[0]!;
+		worker.beancheck.mockClear();
+		worker.beancheck.mockResolvedValueOnce(JSON.stringify({
+			errors: [{ file: '/work/ledger/main.bean', line: 1, message: 'example error' }],
+			flags: [],
+			pads: {},
+			general: {
+				accounts: {
+					'Assets:Cash': {
+						open: '2020-01-01',
+						currencies: ['USD'],
+						close: '',
+						balance: ['42.00 USD'],
+						balance_incl_subaccounts: ['42.00 USD'],
+					},
+				},
+				commodities: ['USD'],
+				payees: [],
+				narrations: [],
+				tags: [],
+				links: [],
+			},
+		}));
+
+		fixture.open.fire({
+			document: TextDocument.create('file:///one/trip_jp.bean', 'beancount', 1, '2026-01-01 open Assets:Cash'),
+		});
+		await vi.advanceTimersByTimeAsync(400);
+
+		expect(worker.beancheck).toHaveBeenCalledTimes(1);
+		expect(worker.beancheck).toHaveBeenCalledWith(expect.any(String), { mode: 'full' });
+		expect(manager.getErrors()).toHaveLength(1);
+		expect(manager.getBalance('Assets:Cash', false)).toEqual([{ number: '42.00', currency: 'USD' }]);
+		expect(manager.getEvaluationState().diagnosticsStatus).toBe('fresh');
+	});
 });

@@ -68,18 +68,11 @@ class BeancountBrowserManager implements RealBeancountManager {
 	private configDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 	private static readonly CONFIG_DEBOUNCE_MS = 500;
 	private static readonly SYNC_FLUSH_DEBOUNCE_MS = 50;
-	private static readonly DIAGNOSTICS_DEBOUNCE_MS = 250;
-	private static readonly FULL_IDLE_DEBOUNCE_MS = 1200;
-	private static readonly WATCHED_FILES_FULL_DEBOUNCE_MS = 300;
+	private static readonly FULL_IDLE_DEBOUNCE_MS = 200;
+	private static readonly WATCHED_FILES_FULL_DEBOUNCE_MS = 200;
 	private inputGeneration = 0;
-	private queuedDiagnosticsGeneration = 0;
 	private appliedDiagnosticsGeneration = 0;
 	private diagnosticsStatus: RuntimeEvaluationState['diagnosticsStatus'] = 'pending';
-	private hasPendingDiagnosticsRun = false;
-	private diagnosticsQueuePromise: Promise<void> | null = null;
-	private activeDiagnosticsTokenSource: CancellationTokenSource | null = null;
-	private activeDiagnosticsRunGeneration = 0;
-	private diagnosticsDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 	private queuedFullGeneration = 0;
 	private appliedFullGeneration = 0;
 	private hasPendingFullRun = false;
@@ -159,7 +152,6 @@ class BeancountBrowserManager implements RealBeancountManager {
 	}
 
 	requestEvaluation(): void {
-		void this.scheduleDiagnosticsRevalidate(this.inputGeneration);
 		void this.scheduleFullRevalidate(this.inputGeneration);
 	}
 
@@ -172,7 +164,6 @@ class BeancountBrowserManager implements RealBeancountManager {
 		this.markBeancheckInputChanged('main-file-updated');
 		await this.refreshConfiguration();
 		await this.refreshFileTree();
-		await this.scheduleDiagnosticsRevalidate(this.inputGeneration, { immediate: true });
 		await this.scheduleFullRevalidate(this.inputGeneration, { immediate: true });
 	}
 
@@ -213,19 +204,13 @@ class BeancountBrowserManager implements RealBeancountManager {
 			this.staleDerivedResult = null;
 			this.padFileCache.clear();
 			this.clearRevalidateTimers();
-			this.activeDiagnosticsTokenSource?.cancel();
-			this.activeDiagnosticsTokenSource?.dispose();
-			this.activeDiagnosticsTokenSource = null;
-			this.activeDiagnosticsRunGeneration = 0;
 			this.activeFullTokenSource?.cancel();
 			this.activeFullTokenSource?.dispose();
 			this.activeFullTokenSource = null;
 			this.activeFullRunGeneration = 0;
 			this.inputGeneration = 0;
-			this.queuedDiagnosticsGeneration = 0;
 			this.appliedDiagnosticsGeneration = 0;
 			this.diagnosticsStatus = 'failed';
-			this.hasPendingDiagnosticsRun = false;
 			this.queuedFullGeneration = 0;
 			this.appliedFullGeneration = 0;
 			this.hasPendingFullRun = false;
@@ -242,7 +227,6 @@ class BeancountBrowserManager implements RealBeancountManager {
 		this.runtimeReady = true;
 		this.emitLedgerEvent(GlobalEvents.BeancountRuntimeReady);
 		this.markBeancheckInputChanged('runtime-reconfigured');
-		await this.scheduleDiagnosticsRevalidate(this.inputGeneration, { immediate: true });
 		await this.scheduleFullRevalidate(this.inputGeneration, { immediate: true });
 	}
 
@@ -288,15 +272,6 @@ class BeancountBrowserManager implements RealBeancountManager {
 		}
 
 		if (
-			this.activeDiagnosticsTokenSource
-			&& this.activeDiagnosticsRunGeneration < this.inputGeneration
-		) {
-			this.logger.debug(
-				`cancelling diagnostics generation ${this.activeDiagnosticsRunGeneration} due to ${reason} (generation=${this.inputGeneration})`,
-			);
-			this.activeDiagnosticsTokenSource.cancel();
-		}
-		if (
 			this.activeFullTokenSource
 			&& this.activeFullRunGeneration < this.inputGeneration
 		) {
@@ -326,7 +301,6 @@ class BeancountBrowserManager implements RealBeancountManager {
 		const changed = this.queueFileUpdate(uri, content);
 		if (changed) {
 			this.markBeancheckInputChanged('document-sync');
-			void this.scheduleDiagnosticsRevalidate();
 			void this.scheduleFullRevalidate();
 		}
 	}
@@ -369,7 +343,6 @@ class BeancountBrowserManager implements RealBeancountManager {
 		if (updates.length || removed.length) {
 			await this.workerClient.sync(updates, removed);
 			this.markBeancheckInputChanged('watched-files');
-			void this.scheduleDiagnosticsRevalidate();
 			void this.scheduleFullRevalidate(this.inputGeneration, {
 				debounceMs: BeancountBrowserManager.WATCHED_FILES_FULL_DEBOUNCE_MS,
 			});
@@ -463,10 +436,6 @@ class BeancountBrowserManager implements RealBeancountManager {
 	}
 
 	private clearRevalidateTimers(): void {
-		if (this.diagnosticsDebounceTimer) {
-			clearTimeout(this.diagnosticsDebounceTimer);
-			this.diagnosticsDebounceTimer = null;
-		}
 		if (this.fullDebounceTimer) {
 			clearTimeout(this.fullDebounceTimer);
 			this.fullDebounceTimer = null;
@@ -535,113 +504,8 @@ class BeancountBrowserManager implements RealBeancountManager {
 		return result;
 	}
 
-	private async runBeanCheckDiagnostics(token: CancellationToken): Promise<string | null> {
-		return this.runBeanCheckByMode('diagnostics', token);
-	}
-
 	private async runBeanCheckFull(token: CancellationToken): Promise<string | null> {
 		return this.runBeanCheckByMode('full', token);
-	}
-
-	private async scheduleDiagnosticsRevalidate(
-		targetGeneration = this.inputGeneration,
-		options?: { immediate?: boolean },
-	): Promise<void> {
-		if (this.enabledMode === 'off' || !this.mainFile) {
-			return;
-		}
-		if (options?.immediate) {
-			this.enqueueDiagnosticsRevalidate(targetGeneration);
-			await this.diagnosticsQueuePromise;
-			return;
-		}
-		if (this.diagnosticsDebounceTimer) {
-			clearTimeout(this.diagnosticsDebounceTimer);
-		}
-		this.diagnosticsDebounceTimer = setTimeout(() => {
-			this.diagnosticsDebounceTimer = null;
-			this.enqueueDiagnosticsRevalidate(targetGeneration);
-		}, BeancountBrowserManager.DIAGNOSTICS_DEBOUNCE_MS);
-	}
-
-	private enqueueDiagnosticsRevalidate(targetGeneration: number): void {
-		this.queuedDiagnosticsGeneration = Math.max(this.queuedDiagnosticsGeneration, targetGeneration);
-		this.hasPendingDiagnosticsRun = true;
-		if (
-			this.activeDiagnosticsTokenSource
-			&& this.activeDiagnosticsRunGeneration < this.queuedDiagnosticsGeneration
-		) {
-			this.activeDiagnosticsTokenSource.cancel();
-		}
-
-		if (!this.diagnosticsQueuePromise) {
-			this.diagnosticsQueuePromise = this.processDiagnosticsQueue()
-				.finally(() => {
-					this.diagnosticsQueuePromise = null;
-				});
-		}
-	}
-
-	private async processDiagnosticsQueue(): Promise<void> {
-		while (this.hasPendingDiagnosticsRun) {
-			this.hasPendingDiagnosticsRun = false;
-			const targetGeneration = this.queuedDiagnosticsGeneration;
-			const tokenSource = new CancellationTokenSource();
-			this.activeDiagnosticsTokenSource = tokenSource;
-			this.activeDiagnosticsRunGeneration = targetGeneration;
-			try {
-				await this.revalidateDiagnostics(targetGeneration, tokenSource.token);
-			} catch (error) {
-				await this.recoverRuntimeAfterFailure(error, targetGeneration, 'diagnostics');
-			} finally {
-				if (this.activeDiagnosticsTokenSource === tokenSource) {
-					this.activeDiagnosticsTokenSource = null;
-					this.activeDiagnosticsRunGeneration = 0;
-				}
-				tokenSource.dispose();
-			}
-		}
-	}
-
-	private async revalidateDiagnostics(targetGeneration: number, token: CancellationToken): Promise<void> {
-		if (token.isCancellationRequested || targetGeneration !== this.inputGeneration) {
-			return;
-		}
-		this.logger.info(`running browser beancheck diagnostics generation=${targetGeneration}`);
-		const r = await this.runBeanCheckDiagnostics(token);
-		if (!r) {
-			if (!token.isCancellationRequested && targetGeneration === this.inputGeneration) {
-				this.markDiagnosticsFailed();
-			}
-			return;
-		}
-
-		if (token.isCancellationRequested || targetGeneration !== this.inputGeneration) {
-			this.logger.info(
-				`discarding stale browser beancheck result generation=${targetGeneration}; latest generation=${this.inputGeneration}`,
-			);
-			return;
-		}
-
-		let parsed: BeancheckOutput;
-		try {
-			parsed = JSON.parse(r) as BeancheckOutput;
-		} catch (error) {
-			throw new Error(`failed to parse browser beancheck result: ${String(error)}`, { cause: error });
-		}
-		if (token.isCancellationRequested || targetGeneration !== this.inputGeneration) {
-			return;
-		}
-
-		const rewritten = this.rewriteDiagnosticsUris(parsed);
-		this.diagnosticsResult = {
-			errors: rewritten.errors,
-			flags: rewritten.flags,
-		};
-		this.appliedDiagnosticsGeneration = targetGeneration;
-		this.diagnosticsStatus = 'fresh';
-		this.recoveryAttempts.delete(`${targetGeneration}:diagnostics`);
-		this.emitLedgerEvent(GlobalEvents.BeancountDiagnosticsUpdated);
 	}
 
 	private async scheduleFullRevalidate(
@@ -709,6 +573,9 @@ class BeancountBrowserManager implements RealBeancountManager {
 		this.logger.info(`running browser beancheck full generation=${targetGeneration}`);
 		const r = await this.runBeanCheckFull(token);
 		if (!r) {
+			if (!token.isCancellationRequested && targetGeneration === this.inputGeneration) {
+				this.markDiagnosticsFailed();
+			}
 			return;
 		}
 		if (token.isCancellationRequested || targetGeneration !== this.inputGeneration) {
@@ -721,14 +588,19 @@ class BeancountBrowserManager implements RealBeancountManager {
 		try {
 			parsed = JSON.parse(r) as BeancheckOutput;
 		} catch (error) {
-			this.logger.error(`failed to parse browser beancheck result: ${String(error)}`);
-			return;
+			throw new Error(`failed to parse browser beancheck result: ${String(error)}`, { cause: error });
 		}
 		if (token.isCancellationRequested || targetGeneration !== this.inputGeneration) {
 			return;
 		}
 
 		const rewritten = this.rewriteFileUris(parsed);
+		this.diagnosticsResult = {
+			errors: rewritten.errors,
+			flags: rewritten.flags,
+		};
+		this.appliedDiagnosticsGeneration = targetGeneration;
+		this.diagnosticsStatus = 'fresh';
 		this.derivedResult = {
 			general: rewritten.general,
 			pads: rewritten.pads,
@@ -737,6 +609,7 @@ class BeancountBrowserManager implements RealBeancountManager {
 		this.padFileCache.clear();
 		this.appliedFullGeneration = targetGeneration;
 		this.recoveryAttempts.delete(`${targetGeneration}:full`);
+		this.emitLedgerEvent(GlobalEvents.BeancountDiagnosticsUpdated);
 		this.emitLedgerEvent(GlobalEvents.BeancountDerivedDataUpdated);
 	}
 
@@ -753,7 +626,7 @@ class BeancountBrowserManager implements RealBeancountManager {
 			}`,
 		);
 		if (this.recoveryAttempts.has(attemptKey)) {
-			if (mode === 'diagnostics') this.markDiagnosticsFailed();
+			this.markDiagnosticsFailed();
 			return;
 		}
 		this.recoveryAttempts.add(attemptKey);
@@ -779,11 +652,10 @@ class BeancountBrowserManager implements RealBeancountManager {
 		try {
 			await this.runtimeRecoveryPromise;
 			if (generation !== this.inputGeneration) return;
-			if (mode === 'diagnostics') this.hasPendingDiagnosticsRun = true;
-			else this.hasPendingFullRun = true;
+			this.hasPendingFullRun = true;
 		} catch (recoveryError) {
 			this.logger.error(`browser runtime recovery failed: ${String(recoveryError)}`);
-			if (mode === 'diagnostics') this.markDiagnosticsFailed();
+			this.markDiagnosticsFailed();
 		}
 	}
 
@@ -921,14 +793,6 @@ class BeancountBrowserManager implements RealBeancountManager {
 		};
 	}
 
-	private rewriteDiagnosticsUris(result: BeancheckOutput): BeancheckDiagnosticsResult {
-		const rewritten = this.rewriteFileUris(result);
-		return {
-			errors: rewritten.errors,
-			flags: rewritten.flags,
-		};
-	}
-
 	getErrors(): BeancountError[] {
 		return this.diagnosticsResult?.errors ?? [];
 	}
@@ -982,10 +846,6 @@ class BeancountBrowserManager implements RealBeancountManager {
 		}
 		this.clearRevalidateTimers();
 		this.clearPendingSyncBuffers();
-		this.activeDiagnosticsTokenSource?.cancel();
-		this.activeDiagnosticsTokenSource?.dispose();
-		this.activeDiagnosticsTokenSource = null;
-		this.activeDiagnosticsRunGeneration = 0;
 		this.activeFullTokenSource?.cancel();
 		this.activeFullTokenSource?.dispose();
 		this.activeFullTokenSource = null;

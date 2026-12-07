@@ -147,4 +147,198 @@ print(json.dumps({
 			await rm(rootPath, { recursive: true, force: true });
 		}
 	});
+
+	it('maintains exact parity with full loader across checkpointed incremental edits', async () => {
+		const rootPath = await mkdtemp(join(tmpdir(), 'bean-incremental-parity-'));
+		const mainPath = join(rootPath, 'main.bean');
+		const accountsPath = join(rootPath, 'accounts.bean');
+		const historyPath = join(rootPath, 'history.bean');
+		const tailPath = join(rootPath, 'tail.bean');
+		const pricesPath = join(rootPath, 'prices.bean');
+
+		const historyLines: string[] = [];
+		for (let i = 0; i < 600; i++) {
+			const month = String((i % 10) + 1).padStart(2, '0');
+			const day = String((i % 25) + 1).padStart(2, '0');
+			historyLines.push(
+				`2025-${month}-${day} * "Hist ${i}" "Item ${i}"`,
+				`  Expenses:Food 1.00 USD`,
+				`  Assets:Cash -1.00 USD`,
+			);
+		}
+		const initialTail = [
+			'2025-12-01 * "Tail Base" "Coffee"',
+			'  Expenses:Food 5.00 USD',
+			'  Assets:Cash -5.00 USD',
+			'',
+		].join('\n');
+
+		await writeFile(
+			mainPath,
+			[
+				'plugin "beancount.plugins.check_commodity"',
+				'include "accounts.bean"',
+				'include "history.bean"',
+				'include "tail.bean"',
+				'include "prices.bean"',
+				'',
+			].join('\n'),
+		);
+		await writeFile(
+			accountsPath,
+			[
+				'2020-01-01 commodity USD',
+				'2020-01-01 commodity EUR',
+				'2020-01-01 open Assets:Cash',
+				'2020-01-01 open Expenses:Food',
+				'2020-01-01 open Equity:Opening-Balances',
+				'2020-01-02 * "Seed"',
+				'  Assets:Cash 10000.00 USD',
+				'  Equity:Opening-Balances -10000.00 USD',
+				'',
+			].join('\n'),
+		);
+		await writeFile(historyPath, historyLines.join('\n') + '\n');
+		await writeFile(tailPath, initialTail);
+		await writeFile(pricesPath, '2025-12-01 price EUR 1.10 USD\n');
+
+		const probe = String.raw`
+import json
+import os
+from pathlib import Path
+import sys
+
+from beancount.parser import parser as beancount_parser
+
+orig_parse_file = beancount_parser.parse_file
+
+ns = {"__name__": "parity_probe"}
+exec(Path(sys.argv[1]).read_text(encoding="utf-8"), ns)
+ns["loader"].initialize(False)
+ns["install_incremental_parse_cache"](sys.argv[2], stat_validate=True)
+
+main_file, tail_file, prices_file = sys.argv[3], sys.argv[4], sys.argv[5]
+
+def normalize(out):
+    return {
+        "errors": sorted((os.path.normpath(e["file"]), int(e["line"]), e["message"]) for e in out["errors"]),
+        "flags": sorted((os.path.normpath(f["file"]), int(f["line"]), f["message"], f["flag"]) for f in out["flags"]),
+        "accounts": {
+            k: {
+                "open": v["open"],
+                "currencies": sorted(v["currencies"]),
+                "close": v["close"],
+                "balance": sorted(v["balance"]),
+                "balance_incl_subaccounts": sorted(v["balance_incl_subaccounts"]),
+            }
+            for k, v in out["general"]["accounts"].items()
+        },
+        "pads": {os.path.normpath(fn): items for fn, items in (out.get("pads") or {}).items()},
+    }
+
+def run_stock():
+    # Bypass engine by temporarily swapping parse_file back to orig_parse_file.
+    cur = beancount_parser.parse_file
+    beancount_parser.parse_file = orig_parse_file
+    try:
+        return ns["run_beancheck"](main_file, mode="full")
+    finally:
+        beancount_parser.parse_file = cur
+
+results = {}
+
+# 1. Cold build (populates checkpoints across 600+ entries)
+got_cold = ns["run_beancheck"](main_file, mode="full")
+results["cold_match"] = normalize(got_cold) == normalize(run_stock())
+results["checkpoint_count"] = len(ns["_engine"]._state.checkpoints)
+
+# 2. Tail transaction edit
+orig_tail = Path(tail_file).read_text(encoding="utf-8")
+Path(tail_file).write_text(
+    orig_tail + '\n2025-12-15 * "Lunch" "Burger"\n  Expenses:Food 12.50 USD\n  Assets:Cash -12.50 USD\n',
+    encoding="utf-8",
+)
+ns["invalidate_incremental_parse_cache"]([tail_file])
+got_tail = ns["run_beancheck"](main_file, mode="full")
+results["tail_match"] = normalize(got_tail) == normalize(run_stock())
+
+# 3. Unbalanced transaction error
+Path(tail_file).write_text(
+    orig_tail + '\n2025-12-15 * "Bad" "Txn"\n  Expenses:Food 12.50 USD\n  Assets:Cash -10.00 USD\n',
+    encoding="utf-8",
+)
+ns["invalidate_incremental_parse_cache"]([tail_file])
+got_unbal = ns["run_beancheck"](main_file, mode="full")
+results["unbalanced_match"] = normalize(got_unbal) == normalize(run_stock())
+results["unbalanced_error_count"] = len(got_unbal["errors"])
+
+# 4. Pad straddling checkpoint boundary (pad before last checkpoint, balance after)
+Path(tail_file).write_text(
+    orig_tail + '\n2025-05-01 pad Assets:Cash Equity:Opening-Balances\n2025-12-20 balance Assets:Cash 9000.00 USD\n',
+    encoding="utf-8",
+)
+ns["invalidate_incremental_parse_cache"]([tail_file])
+got_pad = ns["run_beancheck"](main_file, mode="full")
+results["straddling_pad_match"] = normalize(got_pad) == normalize(run_stock())
+
+# 5. Price-only edit with undeclared commodity (check_commodity parity)
+Path(tail_file).write_text(orig_tail, encoding="utf-8")
+ns["invalidate_incremental_parse_cache"]([tail_file])
+ns["run_beancheck"](main_file, mode="full")
+Path(prices_file).write_text("2025-12-01 price EUR 1.10 USD\n2025-12-15 price XYZ 2.00 USD\n", encoding="utf-8")
+ns["invalidate_incremental_parse_cache"]([prices_file])
+got_price = ns["run_beancheck"](main_file, mode="full")
+results["price_check_commodity_match"] = normalize(got_price) == normalize(run_stock())
+results["price_error_count"] = len(got_price["errors"])
+
+# 6. Incomplete posting interpolation via cached engine state
+Path(prices_file).write_text("2025-12-01 price EUR 1.10 USD\n", encoding="utf-8")
+Path(tail_file).write_text(
+    orig_tail + '\n2025-12-20 * "Interp" "Test"\n  Expenses:Food 33.25 USD\n  Assets:Cash\n',
+    encoding="utf-8",
+)
+ns["invalidate_incremental_parse_cache"]([prices_file, tail_file])
+lines = Path(tail_file).read_text(encoding="utf-8").splitlines()
+interp = ns["interpolate_incomplete_posting"](main_file, tail_file, len(lines) - 2, len(lines), "Assets:Cash")
+results["interp"] = interp
+
+print(json.dumps(results))
+`;
+
+		try {
+			const script = fileURLToPath(new URL('../../node/beancheck.py', import.meta.url));
+			const { stdout } = await execa(process.env['BEANCOUNT_PYTHON'] ?? 'python3', [
+				'-c',
+				probe,
+				script,
+				rootPath,
+				mainPath,
+				tailPath,
+				pricesPath,
+			]);
+			const res = JSON.parse(stdout) as {
+				cold_match: boolean;
+				checkpoint_count: number;
+				tail_match: boolean;
+				unbalanced_match: boolean;
+				unbalanced_error_count: number;
+				straddling_pad_match: boolean;
+				price_check_commodity_match: boolean;
+				price_error_count: number;
+				interp: { number: string; currency: string } | null;
+			};
+
+			expect(res.cold_match).toBe(true);
+			expect(res.checkpoint_count).toBeGreaterThan(1);
+			expect(res.tail_match).toBe(true);
+			expect(res.unbalanced_match).toBe(true);
+			expect(res.unbalanced_error_count).toBe(1);
+			expect(res.straddling_pad_match).toBe(true);
+			expect(res.price_check_commodity_match).toBe(true);
+			expect(res.price_error_count).toBe(1);
+			expect(res.interp).toEqual({ number: '-33.25', currency: 'USD' });
+		} finally {
+			await rm(rootPath, { recursive: true, force: true });
+		}
+	});
 });

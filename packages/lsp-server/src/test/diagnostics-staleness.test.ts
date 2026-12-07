@@ -99,13 +99,17 @@ it('node diagnostics unfreeze after the current evaluation fails', async () => {
 	const { connection, documents } = createDependencies();
 	const manager = seedDiagnostics(beananagerFactory(connection, documents)) as DiagnosticsManagerInternals & {
 		runBeanCheck(): Promise<null>;
-		revalidateDiagnostics(generation: number, token: typeof CancellationToken.None): Promise<void>;
+		revalidateBeanCheck(generation: number, token: typeof CancellationToken.None): Promise<void>;
 	};
-	manager.markBeancheckInputChanged('document-sync');
-	manager.runBeanCheck = () => Promise.resolve(null);
+	try {
+		manager.markBeancheckInputChanged('document-sync');
+		manager.runBeanCheck = () => Promise.resolve(null);
 
-	await manager.revalidateDiagnostics(2, CancellationToken.None);
+		await manager.revalidateBeanCheck(2, CancellationToken.None);
 
-	expect(manager.getErrors()).toEqual([]);
-	expect(manager.getEvaluationState().diagnosticsStatus).toBe('failed');
+		expect(manager.getErrors()).toEqual([]);
+		expect(manager.getEvaluationState().diagnosticsStatus).toBe('failed');
+	} finally {
+		manager.dispose?.();
+	}
 });
