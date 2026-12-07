@@ -74,7 +74,7 @@ function createCancellationError(): Error {
 	return error;
 }
 
-class BeancheckRpcClient {
+export class BeancheckRpcClient {
 	private process: ChildProcessWithoutNullStreams | null = null;
 	private rpcConnection: MessageConnection | null = null;
 	private startPromise: Promise<void> | null = null;
@@ -139,7 +139,7 @@ class BeancheckRpcClient {
 			return;
 		}
 		try {
-			await this.rpcConnection.sendRequest('beancheck/invalidate', { files });
+			await this.rpcConnection.sendRequest('beancheck/invalidate', { paths: files });
 		} catch (error) {
 			this.logger.debug(`beancheck/invalidate failed: ${asError(error).message}`);
 		}

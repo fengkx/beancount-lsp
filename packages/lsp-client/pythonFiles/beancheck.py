@@ -4818,6 +4818,8 @@ def _serve_rpc_stdio():
 
         if method == "beancheck/invalidate":
             paths = params.get("paths")
+            if not isinstance(paths, list):
+                paths = params.get("files")
             if isinstance(paths, list):
                 invalidate_incremental_parse_cache(
                     [p for p in paths if isinstance(p, str) and p]

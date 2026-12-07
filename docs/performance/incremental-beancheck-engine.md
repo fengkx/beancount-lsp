@@ -106,8 +106,8 @@
    - `_can_reuse_identical` 确认入口文件、文件顺序、全部 `file_versions`、`load_errors` 与外部 `Document` 存在性快照均无变化，且当前账本可安全缓存（`all_plugins_incremental == True`）时，直接返回缓存的 `diag_output_cache` 或 `full_output_cache`。
    - `interpolate_incomplete_posting` 同步利用惰性构建的 `(normpath, lineno) -> Transaction` 索引实现亚毫秒级查询。
 
-2. **Fast Path 1（仅 `Price` / 注释变更，`~1–7 ms`）**
-   - `_compute_file_diff` 发现所有改动文件的 `non_price_entries` 均未变化。
+2. **Fast Path 1（仅 `Price` 或不引起后续条目行号偏移的注释变更，`~1–7 ms`）**
+   - `_compute_file_diff` 发现所有改动文件的 `non_price_entries` 均未变化（注：若增删行导致后续条目 `lineno` 偏移，为保证诊断/pad/排序行号精确，会进入 Fast Path 2 或在涉及结构性指令时触发全量重建）。
    - 完全跳过 booking、pad、balance、validation 与余额重算，仅更新解析错误、`check_commodity`（如启用）和显式 `Document` 文件存在性错误。
 
 3. **Fast Path 2（检查点后缀恢复，`~6–12 ms`）**
@@ -166,7 +166,7 @@ Python 中 `Decimal('1.0') == Decimal('1.00')` 为 `True`，但 Beancount 会依
 | 修改/新增末尾 1 笔普通交易                             | Fast Path 2                           | 只重解析 1 个文件，从尾部检查点恢复并重算最后几十条记录，只重算脏账户及祖先余额                      |
 | 仅将 `1.0 USD` 改为 `1.00 USD`                         | Fast Path 2                           | `_entry_equal_exact` 检出 `Decimal` 指数变化，重新 booking 并按更严格容差报错                        |
 | 修改了被早期 `Pad` 跨检查点影响的交易                  | Fast Path 2（回退检查点）             | `_select_safe_checkpoint` 检测到 `Pad` 跨界，自动退到该 `Pad` 之前的安全检查点重算                   |
-| 粘贴大量 `price` 行或修改注释                          | Fast Path 1                           | 跳过 booking/pad/balance/余额，仅刷新解析错误与 `check_commodity`                                    |
+| 粘贴大量 `price` 行或修改不改变后续行号的注释          | Fast Path 1                           | 跳过 booking/pad/balance/余额，仅刷新解析错误与 `check_commodity`                                    |
 | 外部磁盘创建/删除 `document` 指向的 PDF                | Fast Path 0 失效 → Fast Path 1 或全量 | 检测到 `document_exists_snapshot` 变化（或 `option "documents"` 禁用缓存），立即更新 `DocumentError` |
 | 新增/修改 `open`/`close`/`commodity`/`option`/`plugin` | `_build_full`                         | 结构性/全局配置变更，触发完整重建并生成新的检查点集                                                  |
 

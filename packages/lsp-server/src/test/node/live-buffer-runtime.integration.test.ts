@@ -1,10 +1,26 @@
 import { execa } from 'execa';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { CancellationToken } from 'vscode-languageserver';
+
+vi.mock('@bean-lsp/shared', () => ({
+	Logger: class {
+		debug() {}
+		info() {}
+		warn() {}
+		error() {}
+	},
+}));
+vi.mock('../../node/beancheck.py', async () => ({
+	default: await readFile(new URL('../../node/beancheck.py', import.meta.url), 'utf8'),
+}));
+
+import { Logger } from '@bean-lsp/shared';
 import type { SourceSnapshot } from '../../common/ledger/snapshots';
+import { BeancheckRpcClient } from '../../node/beancount-manager';
 import { ShadowWorkspace } from '../../node/shadow-workspace';
 
 const runIntegration = process.env['BEANCOUNT_RUNTIME_INTEGRATION'] === '1';
@@ -530,6 +546,50 @@ print(json.dumps(results))
 				p5_bad_plugin_config_match: true,
 			});
 		} finally {
+			await rm(rootPath, { recursive: true, force: true });
+		}
+	});
+
+	it('invalidates parse cache via Node BeancheckRpcClient even when stat signature is unchanged', async () => {
+		const rootPath = await mkdtemp(join(tmpdir(), 'beancount-lsp-rpc-invalidate-'));
+		const mainPath = join(rootPath, 'main.bean');
+		const balanced = [
+			'option "operating_currency" "USD"',
+			'2020-01-01 open Assets:Cash USD',
+			'2020-01-01 open Expenses:Food USD',
+			'2020-01-02 * "lunch"',
+			'  Expenses:Food  10.00 USD',
+			'  Assets:Cash   -10.00 USD',
+			'',
+		].join('\n');
+		// Exact same byte length so in-place write + restored mtime keeps (ino, mtime_ns, size) identical!
+		const unbalanced = balanced.replace('10.00 USD', '20.00 USD');
+		expect(Buffer.byteLength(unbalanced)).toBe(Buffer.byteLength(balanced));
+
+		const pythonPath = process.env['BEANCOUNT_PYTHON'] ?? 'python3';
+		const rpcClient = new BeancheckRpcClient(pythonPath, rootPath, new Logger('rpc-invalidate-test'));
+		const fixedTime = new Date('2025-01-01T00:00:00.000Z');
+		try {
+			await writeFile(mainPath, balanced, 'utf8');
+			await utimes(mainPath, fixedTime, fixedTime);
+			const initialStat = await stat(mainPath);
+
+			const first = await rpcClient.runBeancheck(mainPath, 'full', CancellationToken.None);
+			expect(first.errors).toEqual([]);
+
+			await writeFile(mainPath, unbalanced, 'utf8');
+			await utimes(mainPath, fixedTime, fixedTime);
+			const afterStat = await stat(mainPath);
+			expect(afterStat.ino).toBe(initialStat.ino);
+			expect(afterStat.size).toBe(initialStat.size);
+			expect(afterStat.mtimeMs).toBe(initialStat.mtimeMs);
+
+			await rpcClient.invalidateFiles([mainPath]);
+			const second = await rpcClient.runBeancheck(mainPath, 'full', CancellationToken.None);
+			expect(second.errors.length).toBe(1);
+			expect(second.errors[0]!.message).toContain('Transaction does not balance');
+		} finally {
+			await rpcClient.dispose();
 			await rm(rootPath, { recursive: true, force: true });
 		}
 	});
