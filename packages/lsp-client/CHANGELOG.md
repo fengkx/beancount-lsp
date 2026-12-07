@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.0.193
+
+- chore(lsp-client): bump version to 0.0.193 ([ffb238f](https://github.com/fengkx/beancount-lsp/commit/ffb238f))
+- chore: ignore pycache ([f5bcd88](https://github.com/fengkx/beancount-lsp/commit/f5bcd88))
+- perf(beancheck): two-stage checkpoint incremental evaluation engine and a single-pass full diagnostic/balance pipeline (#173) ([e6287a6](https://github.com/fengkx/beancount-lsp/commit/e6287a6))
+
 ## v0.0.192
 
 - fix(lsp-client): resize icon to marketplace dimensions ([541bea0](https://github.com/fengkx/beancount-lsp/commit/541bea0))
