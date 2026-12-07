@@ -147,6 +147,12 @@ export class DiagnosticsFeature implements Feature {
 	private diagnosticsFromBeancount: { [uri: string]: Diagnostic[] } = {};
 	private standaloneBeancountDiagnosticUris = new Set<string>();
 	private readonly validationTokenByUri = new Map<string, CancellationTokenSource>();
+	private readonly configCache = new Map<string, Partial<DiagnosticsConfig>>();
+	private readonly localDiagnosticsCache = new Map<
+		string,
+		{ version: number; configKey: string; optionsRevision: number; diagnostics: Diagnostic[] }
+	>();
+	private optionsRevision = 0;
 	private connection: Connection | undefined;
 	private hasShownBrowserCustomRootParityWarning = false;
 
@@ -171,14 +177,22 @@ export class DiagnosticsFeature implements Feature {
 
 		// Listen for configuration changes
 		globalEventBus.on(GlobalEvents.ConfigurationChanged, async () => {
+			this.configCache.clear();
+			this.localDiagnosticsCache.clear();
 			// Re-validate all open documents with new configuration
 			await this.validateAllDocuments(connection);
 		});
 
 		this.optionsManager.onOptionChange(async e => {
 			if (DiagnosticsFeature.REVALIDATE_ON_OPTION_CHANGE.has(e.name)) {
+				this.optionsRevision += 1;
+				this.localDiagnosticsCache.clear();
 				await this.validateAllDocuments(connection);
 			}
+		});
+
+		this.documents.onDidClose?.(event => {
+			this.localDiagnosticsCache.delete(event.document.uri);
 		});
 
 		// Fetch the configuration initially
@@ -410,6 +424,48 @@ export class DiagnosticsFeature implements Feature {
 		config: DiagnosticsConfig,
 	): Promise<Diagnostic[]> {
 		this.throwIfCancelled(token);
+		if (!supportsDiagnostics(document.uri)) {
+			return [];
+		}
+
+		const configKey = `${config.tolerance}:${config.warnOnIncompleteTransaction ? '1' : '0'}`;
+		const cached = this.localDiagnosticsCache.get(document.uri);
+		let localDiagnostics: Diagnostic[];
+		if (
+			cached
+			&& cached.version === document.version
+			&& cached.configKey === configKey
+			&& cached.optionsRevision === this.optionsRevision
+		) {
+			localDiagnostics = cached.diagnostics;
+		} else {
+			localDiagnostics = await this.computeLocalDiagnostics(document, token, config);
+			this.localDiagnosticsCache.set(document.uri, {
+				version: document.version,
+				configKey,
+				optionsRevision: this.optionsRevision,
+				diagnostics: localDiagnostics,
+			});
+		}
+
+		const beancountDiagnostics = this.diagnosticsFromBeancount[document.uri];
+		if (!beancountDiagnostics) {
+			return localDiagnostics;
+		}
+		this.logger.debug(beancountDiagnostics);
+
+		const mergedDiagnostics = this.mergeAndDedupDiagnostics(beancountDiagnostics, localDiagnostics);
+		this.logger.debug(mergedDiagnostics);
+
+		return mergedDiagnostics;
+	}
+
+	private async computeLocalDiagnostics(
+		document: TextDocument,
+		token: CancellationToken,
+		config: DiagnosticsConfig,
+	): Promise<Diagnostic[]> {
+		this.throwIfCancelled(token);
 		const lease = await this.trees.acquireParseTree(document);
 		if (!lease) {
 			return [];
@@ -419,10 +475,6 @@ export class DiagnosticsFeature implements Feature {
 			this.throwIfCancelled(token);
 
 			const diagnostics: Diagnostic[] = [];
-
-			if (!supportsDiagnostics(document.uri)) {
-				return [];
-			}
 
 			// Find all transactions in the document
 			const transactions = await findAllTransactions(tree, document);
@@ -528,16 +580,7 @@ export class DiagnosticsFeature implements Feature {
 			await this.validateAccountRoots(tree, diagnostics, token, document.uri);
 			this.throwIfCancelled(token);
 
-			const beancountDiagnostics = this.diagnosticsFromBeancount[document.uri];
-			if (!beancountDiagnostics) {
-				return diagnostics;
-			}
-			this.logger.debug(beancountDiagnostics);
-
-			const mergedDiagnostics = this.mergeAndDedupDiagnostics(beancountDiagnostics, diagnostics);
-			this.logger.debug(mergedDiagnostics);
-
-			return mergedDiagnostics;
+			return diagnostics;
 		} finally {
 			lease.dispose();
 		}
@@ -634,6 +677,11 @@ export class DiagnosticsFeature implements Feature {
 		connection: Connection,
 		scopeUri?: string,
 	): Promise<Partial<DiagnosticsConfig>> {
+		const cacheKey = scopeUri ?? '';
+		const cached = this.configCache.get(cacheKey);
+		if (cached !== undefined) {
+			return cached;
+		}
 		const result: Partial<DiagnosticsConfig> = {};
 		const direct = await connection.workspace.getConfiguration({
 			scopeUri,
@@ -652,6 +700,7 @@ export class DiagnosticsFeature implements Feature {
 		if (typeof diagnosticsSettings.warnOnIncompleteTransaction === 'boolean') {
 			result.warnOnIncompleteTransaction = diagnosticsSettings.warnOnIncompleteTransaction;
 		}
+		this.configCache.set(cacheKey, result);
 		return result;
 	}
 

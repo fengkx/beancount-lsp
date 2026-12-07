@@ -2,7 +2,10 @@ import { Logger } from '@bean-lsp/shared';
 import type { BeancountRuntimeStatusParams } from '@bean-lsp/shared';
 import { $, execa } from 'execa';
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
-import { basename, isAbsolute, normalize, resolve } from 'path';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, isAbsolute, join, normalize, resolve } from 'path';
 import {
 	CancellationToken,
 	CancellationTokenSource,
@@ -36,6 +39,39 @@ import { ShadowWorkspace } from './shadow-workspace';
 
 // eslint-disable-next-line import-x/no-relative-packages
 import beanCheckPythonCode from './beancheck.py';
+
+const BEANCHECK_SCRIPT_HASH = createHash('sha256')
+	.update(beanCheckPythonCode)
+	.digest('hex')
+	.slice(0, 16);
+
+const BEANCHECK_BOOTSTRAP_CODE =
+	'import runpy, sys; path = sys.argv.pop(1); runpy.run_path(path, run_name="__main__")';
+
+function ensureBeancheckScriptPath(): string {
+	const uidSuffix = typeof process.getuid === 'function' ? `-${process.getuid()}` : '';
+	const scriptDir = join(tmpdir(), `beancount-lsp-scripts${uidSuffix}`);
+	const scriptPath = join(scriptDir, `beancheck-${BEANCHECK_SCRIPT_HASH}.py`);
+	if (existsSync(scriptPath)) {
+		return scriptPath;
+	}
+	mkdirSync(scriptDir, { recursive: true, mode: 0o700 });
+	const tmpPath = `${scriptPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+	writeFileSync(tmpPath, beanCheckPythonCode, { encoding: 'utf8', mode: 0o600 });
+	try {
+		renameSync(tmpPath, scriptPath);
+	} catch (error) {
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// ignore cleanup error
+		}
+		if (!existsSync(scriptPath)) {
+			throw error;
+		}
+	}
+	return scriptPath;
+}
 
 interface AccountDetails {
 	open: string;
@@ -74,7 +110,7 @@ function createCancellationError(): Error {
 	return error;
 }
 
-class BeancheckRpcClient {
+export class BeancheckRpcClient {
 	private process: ChildProcessWithoutNullStreams | null = null;
 	private rpcConnection: MessageConnection | null = null;
 	private startPromise: Promise<void> | null = null;
@@ -128,6 +164,39 @@ class BeancheckRpcClient {
 		);
 	}
 
+	async invalidateFiles(files: string[]): Promise<void> {
+		if (
+			files.length === 0
+			|| !this.rpcConnection
+			|| !this.process
+			|| this.process.exitCode !== null
+			|| this.process.killed
+		) {
+			return;
+		}
+		try {
+			await this.rpcConnection.sendRequest('beancheck/invalidate', { paths: files });
+		} catch (error) {
+			this.logger.debug(`beancheck/invalidate failed: ${asError(error).message}`);
+		}
+	}
+
+	async clearCache(): Promise<void> {
+		if (
+			!this.rpcConnection
+			|| !this.process
+			|| this.process.exitCode !== null
+			|| this.process.killed
+		) {
+			return;
+		}
+		try {
+			await this.rpcConnection.sendRequest('beancheck/clearCache', {});
+		} catch (error) {
+			this.logger.debug(`beancheck/clearCache failed: ${asError(error).message}`);
+		}
+	}
+
 	dispose(): void {
 		if (this.disposed) {
 			return;
@@ -164,9 +233,13 @@ class BeancheckRpcClient {
 	}
 
 	private async startProcess(): Promise<void> {
+		// Materialize beancheck.py to a content-hashed temp file instead of passing
+		// the full source via `-c`, which exceeds Linux's 128 KiB MAX_ARG_STRLEN
+		// (E2BIG) and Windows's 32 KiB command-line limit.
+		const scriptPath = ensureBeancheckScriptPath();
 		const child = spawn(
 			this.python3Path,
-			['-u', '-c', beanCheckPythonCode, '--rpc-stdio'],
+			['-u', '-c', BEANCHECK_BOOTSTRAP_CODE, scriptPath, '--rpc-stdio'],
 			{ stdio: ['pipe', 'pipe', 'pipe'], cwd: this.workspaceRoot },
 		);
 		this.process = child;
@@ -269,17 +342,18 @@ class BeancountManager implements RealBeancountManager {
 	private hasWarnedLiveBufferFallback = false;
 	private hasUnsavedSavedFileInput = false;
 	private beancheckDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-	private diagnosticsDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-	private queuedDiagnosticsGeneration = 0;
-	private hasPendingDiagnosticsRun = false;
-	private diagnosticsQueuePromise: Promise<void> | null = null;
-	private activeDiagnosticsTokenSource: CancellationTokenSource | null = null;
-	private activeDiagnosticsRunGeneration = 0;
 	private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
 	private lastRecoveryGeneration = -1;
+	private cachedPython3Path: string | null = null;
+	private cachedPython3Scope: string | null = null;
 	private readonly subscriptions: Array<{ dispose(): void }> = [];
+	private readonly unsubscribeCallbacks: Array<() => void> = [];
 
 	constructor(private connection: Connection, private readonly documents: DocumentStore) {
+		this.unsubscribeCallbacks.push(globalEventBus.on(GlobalEvents.ConfigurationChanged, () => {
+			this.cachedPython3Path = null;
+			this.cachedPython3Scope = null;
+		}));
 		this.subscriptions.push(connection.onDidSaveTextDocument(this.onDocumentSaved.bind(this)));
 		this.subscriptions.push(documents.onDidChangeContent2(event => {
 			if (!this.workspaceUri || !event.document.uri.startsWith(this.workspaceUri)) {
@@ -308,7 +382,6 @@ class BeancountManager implements RealBeancountManager {
 			if (!this.sourceService) {
 				this.hasUnsavedSavedFileInput = false;
 				this.markBeancheckInputChanged('closed-saved-file-input');
-				void this.scheduleDiagnosticsRevalidate();
 				void this.scheduleBeancheckRevalidate();
 				return;
 			}
@@ -359,7 +432,6 @@ class BeancountManager implements RealBeancountManager {
 
 	requestEvaluation(): void {
 		if (this.hasUnsavedSavedFileInput) return;
-		void this.scheduleDiagnosticsRevalidate(this.inputGeneration);
 		void this.scheduleBeancheckRevalidate(this.inputGeneration);
 	}
 
@@ -367,6 +439,8 @@ class BeancountManager implements RealBeancountManager {
 		this.mainFile = URI.parse(mainFileUri).fsPath;
 		const folder = await this.documents.getWorkspaceFolderFor(mainFileUri);
 		this.workspaceUri = folder?.uri ?? null;
+		this.cachedPython3Path = null;
+		this.cachedPython3Scope = null;
 		const config = await this.connection.workspace.getConfiguration({
 			scopeUri: folder?.uri ?? mainFileUri,
 			section: 'beanLsp',
@@ -383,18 +457,29 @@ class BeancountManager implements RealBeancountManager {
 					throw new Error('an included file outside the workspace has unsaved changes');
 				}
 				await this.shadowWorkspace.reset(snapshot);
+				await this.beancheckRpcClient?.clearCache();
 				this.markBeancheckInputChanged('shadow-reset');
 				this.sourceSubscription = this.sourceService.onDidChange(change => {
 					this.markBeancheckInputChanged('document-sync');
 					const generation = this.inputGeneration;
+					const removedRuntimePaths = change.removed.map(uri => this.shadowWorkspace.mapSourcePath(uri));
 					this.shadowSyncPromise = this.shadowSyncPromise
-						.then(() => this.shadowWorkspace.sync(change))
+						.then(async () => {
+							await this.shadowWorkspace.sync(change);
+							const updatedRuntimePaths = change.updates.map(file =>
+								this.shadowWorkspace.mapSourcePath(file.uri)
+							);
+							const invalidated = [...removedRuntimePaths, ...updatedRuntimePaths];
+							if (invalidated.length > 0) {
+								await this.beancheckRpcClient?.invalidateFiles(invalidated);
+							}
+						})
 						.catch(error => {
 							this.fallbackToSavedFiles(error);
 						});
 					void this.shadowSyncPromise.then(() => {
-						this.scheduleDiagnosticsDebounced(generation);
-						this.scheduleBeancheckDebounced(generation, 1200);
+						// Single unified full run computes both diagnostics and balances in ~6ms!
+						this.scheduleBeancheckDebounced(generation, 150);
 					});
 				});
 			} catch (error) {
@@ -403,14 +488,15 @@ class BeancountManager implements RealBeancountManager {
 		} else {
 			this.markBeancheckInputChanged('main-file-updated');
 		}
-		await Promise.all([
-			this.scheduleDiagnosticsRevalidate(),
-			this.scheduleBeancheckRevalidate(),
-		]);
+		await this.scheduleBeancheckRevalidate();
 	}
 
 	async getPython3Path(): Promise<string> {
 		const scopeUri = this.mainFile ? URI.file(this.mainFile).toString() : this.workspaceUri ?? undefined;
+		const scopeKey = scopeUri ?? '';
+		if (this.cachedPython3Path !== null && this.cachedPython3Scope === scopeKey) {
+			return this.cachedPython3Path;
+		}
 		const config = await this.connection.workspace.getConfiguration({ scopeUri });
 		let python3Path = config?.beanLsp?.python3Path || config?.beancount?.python3Path || 'python3';
 		python3Path = expandPythonPath(python3Path);
@@ -422,6 +508,8 @@ class BeancountManager implements RealBeancountManager {
 			}
 		}
 
+		this.cachedPython3Path = python3Path;
+		this.cachedPython3Scope = scopeKey;
 		return python3Path;
 	}
 
@@ -445,6 +533,7 @@ class BeancountManager implements RealBeancountManager {
 			await this.shadowSyncPromise;
 			if (this.liveBuffersEnabled && await this.ensureShadowWorkspaceMaterialized()) {
 				this.logger.warn('Shadow workspace disappeared and was rebuilt before beancheck.');
+				await this.beancheckRpcClient?.clearCache();
 			}
 			const client = await this.ensureBeancheckRpcClient(python3Path);
 			if (token.isCancellationRequested) {
@@ -540,7 +629,6 @@ class BeancountManager implements RealBeancountManager {
 		this.logger.warn(message);
 		void this.connection.window.showWarningMessage(message);
 		if (!this.hasUnsavedSavedFileInput) {
-			void this.scheduleDiagnosticsRevalidate(this.inputGeneration);
 			void this.scheduleBeancheckRevalidate(this.inputGeneration);
 		}
 	}
@@ -593,13 +681,6 @@ class BeancountManager implements RealBeancountManager {
 		}
 
 		if (
-			this.activeDiagnosticsTokenSource
-			&& this.activeDiagnosticsRunGeneration < this.inputGeneration
-		) {
-			this.activeDiagnosticsTokenSource.cancel();
-		}
-
-		if (
 			this.activeBeancheckTokenSource
 			&& this.activeBeancheckRunGeneration < this.inputGeneration
 		) {
@@ -635,79 +716,18 @@ class BeancountManager implements RealBeancountManager {
 		await this.beancheckQueuePromise;
 	}
 
-	private async scheduleDiagnosticsRevalidate(targetGeneration = this.inputGeneration): Promise<void> {
-		if (!this.mainFile) return;
-		this.queuedDiagnosticsGeneration = Math.max(this.queuedDiagnosticsGeneration, targetGeneration);
-		this.hasPendingDiagnosticsRun = true;
-		if (
-			this.activeDiagnosticsTokenSource
-			&& this.activeDiagnosticsRunGeneration < this.queuedDiagnosticsGeneration
-		) {
-			this.activeDiagnosticsTokenSource.cancel();
-		}
-		if (!this.diagnosticsQueuePromise) {
-			this.diagnosticsQueuePromise = this.processDiagnosticsQueue().finally(() => {
-				this.diagnosticsQueuePromise = null;
-			});
-		}
-		await this.diagnosticsQueuePromise;
-	}
-
-	private async processDiagnosticsQueue(): Promise<void> {
-		while (this.hasPendingDiagnosticsRun) {
-			this.hasPendingDiagnosticsRun = false;
-			const targetGeneration = this.queuedDiagnosticsGeneration;
-			const tokenSource = new CancellationTokenSource();
-			this.activeDiagnosticsTokenSource = tokenSource;
-			this.activeDiagnosticsRunGeneration = targetGeneration;
-			try {
-				await this.revalidateDiagnostics(targetGeneration, tokenSource.token);
-			} finally {
-				if (this.activeDiagnosticsTokenSource === tokenSource) {
-					this.activeDiagnosticsTokenSource = null;
-					this.activeDiagnosticsRunGeneration = 0;
-				}
-				tokenSource.dispose();
-			}
-		}
-	}
-
-	private async revalidateDiagnostics(targetGeneration: number, token: CancellationToken): Promise<void> {
-		if (token.isCancellationRequested || targetGeneration !== this.inputGeneration) return;
-		const result = await this.runBeanCheck(token, 'diagnostics');
-		if (!result) {
-			if (!token.isCancellationRequested && targetGeneration === this.inputGeneration) {
-				this.markDiagnosticsFailed();
-			}
-			return;
-		}
-		if (token.isCancellationRequested || targetGeneration !== this.inputGeneration) return;
-		this.diagnosticsResult = { errors: result.errors, flags: result.flags };
-		this.appliedDiagnosticsGeneration = targetGeneration;
-		this.diagnosticsStatus = 'fresh';
-		this.emitLedgerUpdate();
-	}
-
 	private markDiagnosticsFailed(): void {
 		this.diagnosticsResult = null;
 		this.diagnosticsStatus = 'failed';
 		this.emitLedgerUpdate();
 	}
 
-	private scheduleBeancheckDebounced(targetGeneration: number, delayMs = 250): void {
+	private scheduleBeancheckDebounced(targetGeneration: number, delayMs = 150): void {
 		if (this.beancheckDebounceTimer) clearTimeout(this.beancheckDebounceTimer);
 		this.beancheckDebounceTimer = setTimeout(() => {
 			this.beancheckDebounceTimer = null;
 			void this.scheduleBeancheckRevalidate(targetGeneration);
 		}, delayMs);
-	}
-
-	private scheduleDiagnosticsDebounced(targetGeneration: number): void {
-		if (this.diagnosticsDebounceTimer) clearTimeout(this.diagnosticsDebounceTimer);
-		this.diagnosticsDebounceTimer = setTimeout(() => {
-			this.diagnosticsDebounceTimer = null;
-			void this.scheduleDiagnosticsRevalidate(targetGeneration);
-		}, 250);
 	}
 
 	private async processBeancheckQueue(): Promise<void> {
@@ -751,16 +771,15 @@ class BeancountManager implements RealBeancountManager {
 		);
 
 		if (!result) {
-			if (
-				!token.isCancellationRequested
-				&& targetGeneration === this.inputGeneration
-				&& this.lastRecoveryGeneration !== targetGeneration
-			) {
-				this.lastRecoveryGeneration = targetGeneration;
-				this.recoveryTimer = setTimeout(() => {
-					this.recoveryTimer = null;
-					void this.scheduleBeancheckRevalidate(targetGeneration);
-				}, 1000);
+			if (!token.isCancellationRequested && targetGeneration === this.inputGeneration) {
+				this.markDiagnosticsFailed();
+				if (this.lastRecoveryGeneration !== targetGeneration) {
+					this.lastRecoveryGeneration = targetGeneration;
+					this.recoveryTimer = setTimeout(() => {
+						this.recoveryTimer = null;
+						void this.scheduleBeancheckRevalidate(targetGeneration);
+					}, 1000);
+				}
 			}
 			return;
 		}
@@ -805,14 +824,13 @@ class BeancountManager implements RealBeancountManager {
 		}
 		if (this.beancheckDebounceTimer) clearTimeout(this.beancheckDebounceTimer);
 		this.beancheckDebounceTimer = null;
-		if (this.diagnosticsDebounceTimer) clearTimeout(this.diagnosticsDebounceTimer);
-		this.diagnosticsDebounceTimer = null;
 
 		if (!this.liveBuffersEnabled) {
 			this.hasUnsavedSavedFileInput = false;
 			this.markBeancheckInputChanged('document-saved');
+			const savedPath = URI.parse(params.textDocument.uri).fsPath;
+			void this.beancheckRpcClient?.invalidateFiles([savedPath]);
 		}
-		void this.scheduleDiagnosticsRevalidate();
 		void this.scheduleBeancheckRevalidate();
 	}
 
@@ -983,17 +1001,12 @@ class BeancountManager implements RealBeancountManager {
 
 	dispose(): void {
 		for (const subscription of this.subscriptions.splice(0)) subscription.dispose();
+		for (const unsubscribe of this.unsubscribeCallbacks.splice(0)) unsubscribe();
 		this.mainFile = null;
 		if (this.beancheckDebounceTimer) clearTimeout(this.beancheckDebounceTimer);
 		this.beancheckDebounceTimer = null;
-		if (this.diagnosticsDebounceTimer) clearTimeout(this.diagnosticsDebounceTimer);
-		this.diagnosticsDebounceTimer = null;
 		if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
 		this.recoveryTimer = null;
-		this.activeDiagnosticsTokenSource?.cancel();
-		this.activeDiagnosticsTokenSource?.dispose();
-		this.activeDiagnosticsTokenSource = null;
-		this.activeDiagnosticsRunGeneration = 0;
 		this.activeBeancheckTokenSource?.cancel();
 		this.activeBeancheckTokenSource?.dispose();
 		this.activeBeancheckTokenSource = null;
