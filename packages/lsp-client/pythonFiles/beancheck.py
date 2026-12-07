@@ -744,7 +744,346 @@ def _split_plugin_pipeline(plugins, options_map):
     return "two_stage", has_pre_docs, middle, post_ops
 
 
-def _run_user_plugins_native(entries, options_map, middle_plugins):
+class _MutationTracker:
+    """Tracks in-place mutations made by arbitrary user plugins during Stage 2."""
+
+    __slots__ = ("active", "log")
+
+    def __init__(self):
+        self.active = False
+        self.log = []
+
+    def begin(self):
+        self.log.clear()
+        self.active = True
+
+    def end(self):
+        self.active = False
+
+    def restore_all(self):
+        """Restore all mutated tracked containers back to their pre-Stage-2 snapshots."""
+        for obj in self.log:
+            obj._restore()
+        self.log.clear()
+
+
+class _TrackedDict(dict):
+    """Dict subclass with zero read overhead that records first in-place write during Stage 2."""
+
+    __slots__ = ("_tracker", "_orig")
+
+    def __init__(self, initial, tracker):
+        super().__init__(initial)
+        self._tracker = tracker
+        self._orig = None
+
+    def _record(self):
+        tracker = self._tracker
+        if self._orig is None and tracker.active:
+            self._orig = dict(self)
+            tracker.log.append(self)
+
+    def _restore(self):
+        orig = self._orig
+        if orig is not None:
+            dict.clear(self)
+            dict.update(self, orig)
+            self._orig = None
+
+    def __setitem__(self, k, v):
+        self._record()
+        super().__setitem__(k, v)
+
+    def __delitem__(self, k):
+        self._record()
+        super().__delitem__(k)
+
+    def pop(self, *args):
+        self._record()
+        return super().pop(*args)
+
+    def popitem(self):
+        self._record()
+        return super().popitem()
+
+    def clear(self):
+        self._record()
+        super().clear()
+
+    def update(self, *args, **kwargs):
+        self._record()
+        super().update(*args, **kwargs)
+
+    def setdefault(self, k, default=None):
+        if k not in self:
+            self._record()
+        return super().setdefault(k, default)
+
+    def __ior__(self, other):
+        self._record()
+        return super().__ior__(other)
+
+    def __copy__(self):
+        return dict(self)
+
+    def __deepcopy__(self, memo):
+        res = {}
+        memo[id(self)] = res
+        for k, v in self.items():
+            res[copy.deepcopy(k, memo)] = copy.deepcopy(v, memo)
+        return res
+
+
+class _TrackedPostingsList(list):
+    """List subclass with zero read overhead that records first in-place write during Stage 2."""
+
+    __slots__ = ("_tracker", "_orig")
+
+    def __init__(self, iterable, tracker):
+        super().__init__(iterable)
+        self._tracker = tracker
+        self._orig = None
+
+    def _record(self):
+        tracker = self._tracker
+        if self._orig is None and tracker.active:
+            self._orig = list(self)
+            tracker.log.append(self)
+
+    def _restore(self):
+        orig = self._orig
+        if orig is not None:
+            list.__setitem__(self, slice(None), orig)
+            self._orig = None
+
+    def __setitem__(self, i, v):
+        self._record()
+        super().__setitem__(i, v)
+
+    def __delitem__(self, i):
+        self._record()
+        super().__delitem__(i)
+
+    def append(self, v):
+        self._record()
+        super().append(v)
+
+    def extend(self, v):
+        self._record()
+        super().extend(v)
+
+    def insert(self, i, v):
+        self._record()
+        super().insert(i, v)
+
+    def pop(self, *args):
+        self._record()
+        return super().pop(*args)
+
+    def remove(self, v):
+        self._record()
+        super().remove(v)
+
+    def clear(self):
+        self._record()
+        super().clear()
+
+    def sort(self, *args, **kwargs):
+        self._record()
+        super().sort(*args, **kwargs)
+
+    def reverse(self):
+        self._record()
+        super().reverse()
+
+    def __iadd__(self, v):
+        self._record()
+        return super().__iadd__(v)
+
+    def __imul__(self, n):
+        self._record()
+        return super().__imul__(n)
+
+    def __copy__(self):
+        return list(self)
+
+    def __deepcopy__(self, memo):
+        res = []
+        memo[id(self)] = res
+        for item in self:
+            res.append(copy.deepcopy(item, memo))
+        return res
+
+
+class _PluginInputList(list):
+    """Outer entries list passed to plugins; detects any in-place list mutation."""
+
+    __slots__ = ("_mutated",)
+
+    def __init__(self, iterable=()):
+        super().__init__(iterable)
+        self._mutated = False
+
+    def __setitem__(self, i, v):
+        self._mutated = True
+        super().__setitem__(i, v)
+
+    def __delitem__(self, i):
+        self._mutated = True
+        super().__delitem__(i)
+
+    def append(self, v):
+        self._mutated = True
+        super().append(v)
+
+    def extend(self, v):
+        self._mutated = True
+        super().extend(v)
+
+    def insert(self, i, v):
+        self._mutated = True
+        super().insert(i, v)
+
+    def pop(self, *args):
+        self._mutated = True
+        return super().pop(*args)
+
+    def remove(self, v):
+        self._mutated = True
+        super().remove(v)
+
+    def clear(self):
+        self._mutated = True
+        super().clear()
+
+    def sort(self, *args, **kwargs):
+        self._mutated = True
+        super().sort(*args, **kwargs)
+
+    def reverse(self):
+        self._mutated = True
+        super().reverse()
+
+    def __iadd__(self, v):
+        self._mutated = True
+        return super().__iadd__(v)
+
+    def __imul__(self, n):
+        self._mutated = True
+        return super().__imul__(n)
+
+    def __copy__(self):
+        return list(self)
+
+    def __deepcopy__(self, memo):
+        res = []
+        memo[id(self)] = res
+        for item in self:
+            res.append(copy.deepcopy(item, memo))
+        return res
+
+
+_MUTABLE_META_TYPES = (dict, list, set)
+
+
+def _dict_has_mutable_value(d):
+    for v in d.values():
+        if isinstance(v, _MUTABLE_META_TYPES):
+            # Beancount attaches an immutable dict subclass (`ImmutableDictWithDefault`)
+            # under Transaction.meta['__tolerances__']; it cannot be mutated in place.
+            if type(v).__name__ == "ImmutableDictWithDefault":
+                continue
+            return True
+    return False
+
+
+def _wrap_tracked_entry(entry, tracker):
+    """Wrap entry's mutable containers (meta, postings, posting.meta) for write tracking.
+
+    Returns (wrapped_entry, always_clone) where always_clone is True if the entry
+    contains nested mutable containers (e.g. Custom.values or dict/list in meta)
+    that cannot be tracked at the top level.
+    """
+    t = type(entry)
+    meta = entry.meta
+    if t is Price:
+        if isinstance(meta, dict):
+            if _dict_has_mutable_value(meta):
+                return entry, True
+            return Price(_TrackedDict(meta, tracker), entry.date, entry.currency, entry.amount), False
+        return entry, False
+
+    if t is Transaction:
+        if isinstance(meta, dict):
+            if _dict_has_mutable_value(meta):
+                return entry, True
+            new_meta = _TrackedDict(meta, tracker)
+        else:
+            new_meta = meta
+        postings = entry.postings
+        if postings:
+            new_postings = _TrackedPostingsList((), tracker)
+            append = list.append
+            for p in postings:
+                pm = p.meta
+                if isinstance(pm, dict):
+                    if _dict_has_mutable_value(pm):
+                        return entry, True
+                    pm = _TrackedDict(pm, tracker)
+                append(
+                    new_postings,
+                    Posting(p.account, p.units, p.cost, p.price, p.flag, pm),
+                )
+        else:
+            new_postings = _TrackedPostingsList((), tracker)
+        return (
+            Transaction(
+                new_meta,
+                entry.date,
+                entry.flag,
+                entry.payee,
+                entry.narration,
+                entry.tags,
+                entry.links,
+                new_postings,
+            ),
+            False,
+        )
+
+    if t is Custom:
+        return entry, True
+
+    if isinstance(meta, dict):
+        if _dict_has_mutable_value(meta):
+            return entry, True
+        if hasattr(entry, "_replace"):
+            return entry._replace(meta=_TrackedDict(meta, tracker)), False
+    return entry, False
+
+
+def _clone_entry_deep_mutable(entry):
+    """Defensively clone an entry that may contain nested mutable containers."""
+    t = type(entry)
+    if t is Custom:
+        return copy.deepcopy(entry)
+    cloned = _clone_parsed_entry(entry)
+    if isinstance(cloned.meta, dict) and _dict_has_mutable_value(cloned.meta):
+        cloned = cloned._replace(meta=copy.deepcopy(cloned.meta))
+    if t is Transaction and cloned.postings:
+        for idx, p in enumerate(cloned.postings):
+            if isinstance(p.meta, dict) and _dict_has_mutable_value(p.meta):
+                cloned.postings[idx] = Posting(
+                    p.account,
+                    p.units,
+                    p.cost,
+                    p.price,
+                    p.flag,
+                    copy.deepcopy(p.meta),
+                )
+    return cloned
+
+
+def _run_user_plugins_native(entries, options_map, middle_plugins, tracker=None):
     """Execute arbitrary user/auto plugins with exact stock loader.run_transformations semantics."""
     errors = []
     saved_pythonpath = list(sys.path)
@@ -769,6 +1108,13 @@ def _run_user_plugins_native(entries, options_map, middle_plugins):
                 )
                 continue
 
+            if not isinstance(entries, _PluginInputList):
+                entries = _PluginInputList(entries)
+            entries._mutated = False
+            prev_entries_obj = entries
+            mut_before = len(tracker.log) if tracker is not None else -1
+            all_unchanged = True
+
             for function_name in module.__plugins__:
                 if isinstance(function_name, str):
                     callback = getattr(module, function_name)
@@ -781,6 +1127,7 @@ def _run_user_plugins_native(entries, options_map, middle_plugins):
                 except Exception as exc:
                     if isinstance(exc, SystemExit):
                         raise
+                    all_unchanged = False
                     formatted_traceback = traceback.format_exc().replace("\n", "\n  ")
                     errors.append(
                         loader.LoadError(
@@ -792,11 +1139,100 @@ def _run_user_plugins_native(entries, options_map, middle_plugins):
                     )
                     continue
 
-            entries.sort(key=data.entry_sortkey)
+                if (
+                    entries is not prev_entries_obj
+                    or prev_entries_obj._mutated
+                    or (tracker is not None and len(tracker.log) != mut_before)
+                ):
+                    all_unchanged = False
+
+            if not all_unchanged:
+                entries.sort(key=data.entry_sortkey)
     finally:
         sys.path[:] = saved_pythonpath
 
     return entries, errors
+
+
+def _entry_needs_always_clone(entry):
+    """True if entry was left unwrapped because it has nested mutable containers."""
+    t = type(entry)
+    if t is Custom:
+        return True
+    meta = entry.meta
+    if isinstance(meta, dict) and not isinstance(meta, _TrackedDict):
+        return True
+    if t is Transaction and not isinstance(entry.postings, _TrackedPostingsList):
+        return True
+    return False
+
+
+def _build_tracked_merged(booked_non_price, tracked_prices, tracker):
+    """Wrap booked_non_price and merge-sort with tracked_prices once."""
+    merged = []
+    any_always_clone = False
+    for e in booked_non_price:
+        wrapped, ac = _wrap_tracked_entry(e, tracker)
+        merged.append(wrapped)
+        if ac:
+            any_always_clone = True
+    if tracked_prices:
+        merged.extend(tracked_prices)
+        merged.sort(key=data.entry_sortkey)
+    dates = [e.date for e in merged]
+    if any_always_clone or any(_entry_needs_always_clone(p) for p in tracked_prices):
+        ac_indices = tuple(
+            idx for idx, e in enumerate(merged) if _entry_needs_always_clone(e)
+        )
+    else:
+        ac_indices = ()
+    return merged, dates, ac_indices
+
+
+def _run_stage2_tracked(
+    tracked_merged_entries, always_clone_indices, options_map, middle_plugins, tracker
+):
+    """Run Stage 2 native user plugins on tracked entries with zero-clone fast path.
+
+    If any plugin mutates a cached entry's meta/postings in place, detach only the
+    mutated entries for Stage 3 and roll back the cached containers in `finally`.
+    """
+    plugin_input = _PluginInputList(tracked_merged_entries)
+    if always_clone_indices:
+        for idx in always_clone_indices:
+            plugin_input[idx] = _clone_entry_deep_mutable(plugin_input[idx])
+
+    post_options_map = _clone_options_map(options_map)
+    tracker.begin()
+    try:
+        post_plugin_entries, middle_plugin_errors = _run_user_plugins_native(
+            plugin_input, post_options_map, middle_plugins, tracker=tracker
+        )
+        tracker.end()
+
+        if tracker.log:
+            dirty_container_ids = {id(obj) for obj in tracker.log}
+            for i, e in enumerate(post_plugin_entries):
+                is_dirty = id(e.meta) in dirty_container_ids
+                if not is_dirty and type(e) is Transaction:
+                    ps = e.postings
+                    if id(ps) in dirty_container_ids:
+                        is_dirty = True
+                    else:
+                        for p in ps:
+                            if id(p.meta) in dirty_container_ids:
+                                is_dirty = True
+                                break
+                if is_dirty:
+                    post_plugin_entries[i] = _clone_parsed_entry(e)
+            tracker.restore_all()
+    except BaseException:
+        tracker.end()
+        if tracker.log:
+            tracker.restore_all()
+        raise
+
+    return post_plugin_entries, middle_plugin_errors, post_options_map
 
 
 def _diff_entry_lists_exact(old_entries, new_entries):
@@ -1834,6 +2270,12 @@ class _LedgerState:
         "booking_checkpoints",
         "booking_checkpoint_dates",
         "sorted_price_entries",
+        "stage2_tracker",
+        "tracked_prices",
+        "tracked_price_dates",
+        "tracked_merged_entries",
+        "tracked_merged_dates",
+        "always_clone_indices",
         "post_input_non_price",
         "post_result",
         "document_entries",
@@ -1868,6 +2310,12 @@ class _LedgerState:
         self.booking_checkpoints = []
         self.booking_checkpoint_dates = []
         self.sorted_price_entries = []
+        self.stage2_tracker = None
+        self.tracked_prices = []
+        self.tracked_price_dates = []
+        self.tracked_merged_entries = []
+        self.tracked_merged_dates = []
+        self.always_clone_indices = ()
         self.post_input_non_price = []
         self.post_result = None
         self.document_entries = ()
@@ -2806,22 +3254,43 @@ class IncrementalLedgerEngine:
 
         # Stage 2: Native execution of arbitrary user/auto plugins (two_stage only).
         sorted_price_entries = []
+        stage2_tracker = None
+        tracked_prices = []
+        tracked_price_dates = []
+        tracked_merged_entries = []
+        tracked_merged_dates = []
+        always_clone_indices = ()
         middle_plugin_errors = []
         post_options_map = options_map
         if pipeline_mode == "two_stage":
             sorted_price_entries = self._gather_sorted_prices(file_order, file_records)
-            plugin_input = [_clone_parsed_entry(e) for e in booked_non_price]
+            stage2_tracker = _MutationTracker()
             if sorted_price_entries:
-                plugin_input.extend(
-                    _clone_parsed_entry(e) for e in sorted_price_entries
-                )
-                plugin_input.sort(key=data.entry_sortkey)
-            post_options_map = _clone_options_map(options_map)
-            post_plugin_entries, middle_plugin_errors = _run_user_plugins_native(
-                plugin_input, post_options_map, middle_plugins
+                tracked_prices = [
+                    _wrap_tracked_entry(e, stage2_tracker)[0]
+                    for e in sorted_price_entries
+                ]
+                tracked_price_dates = [e.date for e in tracked_prices]
+            (
+                tracked_merged_entries,
+                tracked_merged_dates,
+                always_clone_indices,
+            ) = _build_tracked_merged(
+                booked_non_price, tracked_prices, stage2_tracker
+            )
+            (
+                post_plugin_entries,
+                middle_plugin_errors,
+                post_options_map,
+            ) = _run_stage2_tracked(
+                tracked_merged_entries,
+                always_clone_indices,
+                options_map,
+                middle_plugins,
+                stage2_tracker,
             )
             post_input_non_price = [
-                e for e in post_plugin_entries if not isinstance(e, Price)
+                e for e in post_plugin_entries if type(e) is not Price
             ]
         else:
             post_input_non_price = booked_non_price
@@ -2857,6 +3326,12 @@ class IncrementalLedgerEngine:
         state.booking_checkpoints = booking_checkpoints
         state.booking_checkpoint_dates = booking_cp_dates
         state.sorted_price_entries = sorted_price_entries
+        state.stage2_tracker = stage2_tracker
+        state.tracked_prices = tracked_prices
+        state.tracked_price_dates = tracked_price_dates
+        state.tracked_merged_entries = tracked_merged_entries
+        state.tracked_merged_dates = tracked_merged_dates
+        state.always_clone_indices = always_clone_indices
         state.post_input_non_price = post_input_non_price
         state.post_result = post_res
         state.document_entries = verified_doc_entries
@@ -3419,6 +3894,8 @@ class IncrementalLedgerEngine:
         parse_errors = self._gather_all_parse_errors(file_order, file_records, load_errors)
 
         # Stage 1: Reuse or incrementally resume booking.
+        booking_cut_date = None
+        booking_prefix_count = None
         if price_only:
             booked_non_price = prev.booked_non_price
             booking_errors = prev.booking_errors
@@ -3426,6 +3903,12 @@ class IncrementalLedgerEngine:
             booking_checkpoints = prev.booking_checkpoints
             booking_cp_dates = prev.booking_checkpoint_dates
         else:
+            if prev.booking_checkpoints:
+                b_idx = bisect.bisect_right(prev.booking_checkpoint_dates, dirty_date) - 1
+                if b_idx >= 0:
+                    bcp = prev.booking_checkpoints[b_idx]
+                    booking_cut_date = bcp.date
+                    booking_prefix_count = bcp.prefix_count
             (
                 booked_non_price,
                 booking_errors,
@@ -3442,10 +3925,21 @@ class IncrementalLedgerEngine:
             and (prev.file_records[fn].price_entries or file_records[fn].price_entries)
             for fn in file_order
         )
+        stage2_tracker = prev.stage2_tracker
+        if stage2_tracker is None:
+            stage2_tracker = _MutationTracker()
+
         if prices_changed:
             sorted_price_entries = self._gather_sorted_prices(file_order, file_records)
+            tracked_prices = [
+                _wrap_tracked_entry(e, stage2_tracker)[0]
+                for e in sorted_price_entries
+            ]
+            tracked_price_dates = [e.date for e in tracked_prices]
         else:
             sorted_price_entries = prev.sorted_price_entries
+            tracked_prices = prev.tracked_prices
+            tracked_price_dates = prev.tracked_price_dates
 
         verified_doc_entries = prev.document_entries
         verified_doc_exists_snapshot = prev.document_exists_snapshot
@@ -3455,17 +3949,78 @@ class IncrementalLedgerEngine:
                 _verify_document_files_with_snapshot(verified_doc_entries, options_map)
             )
 
-        # Stage 2: Execute arbitrary user plugins natively on defensively cloned entries.
-        plugin_input = [_clone_parsed_entry(e) for e in booked_non_price]
-        if sorted_price_entries:
-            plugin_input.extend(_clone_parsed_entry(e) for e in sorted_price_entries)
-            plugin_input.sort(key=data.entry_sortkey)
-        post_options_map = _clone_options_map(options_map)
-        post_plugin_entries, middle_plugin_errors = _run_user_plugins_native(
-            plugin_input, post_options_map, prev.middle_plugins
+        # Stage 2: Maintain tracked merged entries incrementally and run native user plugins
+        # with zero-clone write tracking + automatic rollback on any in-place mutation.
+        if (
+            prev.stage2_tracker is not None
+            and not prices_changed
+            and price_only
+        ):
+            tracked_merged_entries = prev.tracked_merged_entries
+            tracked_merged_dates = prev.tracked_merged_dates
+            always_clone_indices = prev.always_clone_indices
+        elif (
+            prev.stage2_tracker is not None
+            and not prices_changed
+            and booking_cut_date is not None
+            and booking_prefix_count is not None
+        ):
+            merged_cut = bisect.bisect_left(prev.tracked_merged_dates, booking_cut_date)
+            price_cut = bisect.bisect_left(tracked_price_dates, booking_cut_date)
+            suffix_merged = []
+            suffix_any_ac = False
+            for e in booked_non_price[booking_prefix_count:]:
+                wrapped, ac = _wrap_tracked_entry(e, stage2_tracker)
+                suffix_merged.append(wrapped)
+                if ac:
+                    suffix_any_ac = True
+            if price_cut < len(tracked_prices):
+                suffix_prices = tracked_prices[price_cut:]
+                suffix_merged.extend(suffix_prices)
+                if not suffix_any_ac and any(
+                    _entry_needs_always_clone(p) for p in suffix_prices
+                ):
+                    suffix_any_ac = True
+            suffix_merged.sort(key=data.entry_sortkey)
+            tracked_merged_entries = (
+                prev.tracked_merged_entries[:merged_cut] + suffix_merged
+            )
+            tracked_merged_dates = prev.tracked_merged_dates[:merged_cut] + [
+                e.date for e in suffix_merged
+            ]
+            if prev.always_clone_indices or suffix_any_ac:
+                kept_ac = [
+                    idx for idx in prev.always_clone_indices if idx < merged_cut
+                ]
+                if suffix_any_ac:
+                    for offset, e in enumerate(suffix_merged):
+                        if _entry_needs_always_clone(e):
+                            kept_ac.append(merged_cut + offset)
+                always_clone_indices = tuple(kept_ac)
+            else:
+                always_clone_indices = ()
+        else:
+            (
+                tracked_merged_entries,
+                tracked_merged_dates,
+                always_clone_indices,
+            ) = _build_tracked_merged(
+                booked_non_price, tracked_prices, stage2_tracker
+            )
+
+        (
+            post_plugin_entries,
+            middle_plugin_errors,
+            post_options_map,
+        ) = _run_stage2_tracked(
+            tracked_merged_entries,
+            always_clone_indices,
+            options_map,
+            prev.middle_plugins,
+            stage2_tracker,
         )
         post_input_non_price = [
-            e for e in post_plugin_entries if not isinstance(e, Price)
+            e for e in post_plugin_entries if type(e) is not Price
         ]
 
         # Stage 3: Diff post-plugin output against previous run and resume post checkpoints!
@@ -3521,6 +4076,12 @@ class IncrementalLedgerEngine:
         state.booking_checkpoints = booking_checkpoints
         state.booking_checkpoint_dates = booking_cp_dates
         state.sorted_price_entries = sorted_price_entries
+        state.stage2_tracker = stage2_tracker
+        state.tracked_prices = tracked_prices
+        state.tracked_price_dates = tracked_price_dates
+        state.tracked_merged_entries = tracked_merged_entries
+        state.tracked_merged_dates = tracked_merged_dates
+        state.always_clone_indices = always_clone_indices
         state.post_input_non_price = post_input_non_price
         state.post_result = post_res
         state.document_entries = verified_doc_entries

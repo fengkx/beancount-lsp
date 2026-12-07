@@ -104,11 +104,12 @@
 基于此划分，引擎维护两套互相解耦的非均匀日期边界检查点（历史每 `400` 条 1 个，最后 `400` 条尾部窗口每 `50` 条 1 个；后缀重算超过 `150` 条时自动重建后缀检查点）：
 
 - **Stage 1（`_BookingCheckpoint`）**：只保存 `booking` 阶段的账户库存快照与错误前缀。尾部编辑时仅对 `date >= cp.date` 的后缀条目调用原生 `booking_full._book`。
-- **Stage 2（`_run_user_plugins_native`，仅 `two_stage` 模式）**：
-  - 将 Stage 1 的 `booked_non_price` 与缓存的 `sorted_price_entries` 做轻量位置构造克隆（`_clone_parsed_entry`）后归并排序，确保任何用户插件的就地修改都不会污染缓存；
-  - 完全复用 Beancount 原生 `loader.run_transformations` 语义（含 `pythonpath` 注入、`ImportError`/`Exception` 转为 `LoadError`、每个插件后按 `entry_sortkey` 排序）执行 `middle_plugins`。
+- **Stage 2（`_run_stage2_tracked` + `_run_user_plugins_native`，仅 `two_stage` 模式）**：
+  - **零克隆写时追踪（`_TrackedDict` / `_TrackedPostingsList` / `_PluginInputList`）**：为缓存条目中的 `meta`、`postings` 与 `posting.meta` 包装零读开销的追踪子类（读操作 100% 走 CPython 原生 C 路径），并与 `tracked_prices` 维护预归并列表 `tracked_merged_entries`（尾部编辑仅二分切分并重排最后几十条，避免每次克隆/合并 5.5 万条条目）；
+  - 仅在某个用户插件真正原地修改了条目容器时，将受污染条目剥离克隆给 Stage 3 并在 `finally` 中把缓存精准回滚至原状（对 `Custom` 或含嵌套可变值的元数据则直接按位深拷贝隔离；对 `copy.copy`/`copy.deepcopy` 自动返回原生 `dict`/`list`）；
+  - 完全复用 Beancount 原生 `loader.run_transformations` 语义（含 `pythonpath` 注入、`ImportError`/`Exception` 转为 `LoadError`），且若插件未改动外层列表与 `meta` 则跳过冗余的 5.5 万条 `entries.sort`。
 - **Stage 3（`_PostCheckpoint`，`builtin_only` 与 `two_stage` 共用）**：
-  - 在 `two_stage` 下，将 Stage 2 输出的 `post_input_non_price` 与上次运行做保留 `Decimal` 精度的精确 diff（`_diff_entry_lists_exact`），定位插件输出中的最小变更日期 `post_dirty_date`（若插件改变了 `options_map` 或增删了结构性指令则直接全量重建 Stage 3）；
+  - 在 `two_stage` 下，将 Stage 2 输出的 `post_input_non_price` 与上次运行做保留 `Decimal` 精度的精确 diff（`_diff_entry_lists_exact`），未修改的历史条目直接通过对象地址 `a is b` 在 `< 1 ms` 内短路跳过，定位插件输出中的最小变更日期 `post_dirty_date`（若插件改变了 `options_map` 或增删了结构性指令则直接全量重建 Stage 3）；
   - 从安全后置检查点恢复 `pad`、`balance`、`validation`（活跃账户/已开账户/重复 balance/交易平衡校验）与增量余额视图（`own_cost_by_account`、`total_cost_by_account`、`formatted_accounts`、`formatted_pads`），绕过 `realization.realize` 并仅重算脏账户及其祖先。
 
 ### 3.4 瞬态分配期暂停循环 GC
@@ -196,23 +197,22 @@ Python 中 `Decimal('1.0') == Decimal('1.00')` 为 `True`，但 Beancount 会依
 
 对比旧版架构（每次编辑跑 `diagnostics + full` 双次）、原生单次 `loader.load_file` 与通用两阶段检查点引擎（均验证 100% 逐字段对拍一致）：
 
-| 插件配置                                                             | 原生单次 `full` | 旧版双次 (`diag+full`) | 新版冷启动 | 新版无变更命中 | 新版尾部编辑（中位数） | 加速比（vs 单次 / vs 旧版双次） | 一致性    |
-| -------------------------------------------------------------------- | --------------: | ---------------------: | ---------: | -------------: | ---------------------: | ------------------------------: | --------- |
-| **0 用户插件**（`builtin_only`）                                     |        830.2 ms |             1,626.6 ms |   614.0 ms |     **0.6 ms** |             **5.9 ms** |          **140.2× / 274.7×**    | 100% 一致 |
-| **2 轻量插件**（`check_commodity` + `split_income`，`two_stage`）    |        836.7 ms |             1,640.3 ms |   679.2 ms |       147.3 ms |            **95.8 ms** |            **8.7× / 17.1×**     | 100% 一致 |
-| **3 插件**（另含 ~99 ms 的 `check_non_negative`，`two_stage`）       |        958.0 ms |             1,912.0 ms |   778.0 ms |       200.6 ms |           **190.7 ms** |            **5.0× / 10.0×**     | 100% 一致 |
+| 插件配置                                                                      | 原生单次 `full` | 旧版双次 (`diag+full`) | 新版冷启动 | 新版无变更命中 | 新版尾部编辑（中位数） | 加速比（vs 单次 / vs 旧版双次） | 一致性    |
+| ----------------------------------------------------------------------------- | --------------: | ---------------------: | ---------: | -------------: | ---------------------: | ------------------------------: | --------- |
+| **0 用户插件**（`builtin_only`）                                              |        882.8 ms |             1,736.5 ms |   709.9 ms |     **0.7 ms** |             **5.4 ms** |          **163.2× / 321.1×**    | 100% 一致 |
+| **2 轻量插件**（`check_commodity` + `split_income`，`two_stage`）             |        856.4 ms |             1,696.3 ms |   766.3 ms |       138.7 ms |            **46.7 ms** |           **18.3× / 36.3×**     | 100% 一致 |
+| **3 插件**（另含 `fengkx-beancount-plugins 0.1.2` `check_non_negative`）      |        922.0 ms |             1,818.0 ms |   724.9 ms |        65.4 ms |            **71.7 ms** |           **12.9× / 25.3×**     | 100% 一致 |
 
-**`two_stage` 尾部编辑耗时拆解**（55,551 条目）：
+**`two_stage` 尾部编辑耗时拆解**（55,551 条目 + 3 插件）：
 
-- 解析 + 文件 diff + Stage 1 Booking 恢复：`~6 ms`（原全量 booking ~260 ms）
-- 防污染克隆 + 归并 54,847 条目：`~35 ms`
-- Stage 2 原生执行用户插件：`~33 ms`（2 轻量插件）或 `~132 ms`（含 `check_non_negative` 的 ~99 ms 自身耗时）
-- Stage 3 精确 diff（14,751 条目）+ Post 检查点恢复：`~18 ms`（原全量 pad/balance/validation/realize ~350 ms）
+- 解析 + 文件 diff + Stage 1 Booking 恢复 + 追踪后缀归并：`~5 ms`（原全量 booking ~260 ms）
+- Stage 2 原生执行 3 个用户插件（写时追踪零克隆 + 跳过无变动列表重排）：`~55 ms`
+- Stage 3 精确 diff（`is` 地址短路 `~0.8 ms`）+ Post 检查点恢复：`~3 ms`（原全量 pad/balance/validation/realize ~350 ms）
 
 **与「硬编码特定插件」方案的权衡**：
 
 - 若在引擎中硬编码重写 3 个特定插件，尾部编辑可进一步压至 `~7–16 ms`，但需要维护约 600 行高耦合插件复刻代码，上游插件更新易引发语义漂移，且对其他任何自定义插件毫无加速效果。
-- 采用**通用两阶段检查点**后，引擎零硬编码、代码更精简，无插件账本仍达 **5.9 ms（140×–275×）**，含任意第三方插件也能稳定获得 **5×–17×** 端到端提速（实际下界仅取决于用户插件自身 O(N) 扫描耗时）。
+- 采用**通用两阶段检查点 + 写时追踪零克隆**后，引擎零硬编码、任意第三方插件自动受益：无插件账本达 **5.4 ms（163×–321×）**，含 2–3 个原生插件达 **46.7–71.7 ms（13×–36×）**，实际耗时几乎已贴近用户插件自身的原生执行下界。
 
 ### 7.2 Web / Pyodide WASM 实测（`beancount-wasm` v3 + `install_incremental_parse_cache("/work")`）
 

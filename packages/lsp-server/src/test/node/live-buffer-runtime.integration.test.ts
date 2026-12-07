@@ -593,4 +593,196 @@ print(json.dumps(results))
 			await rm(rootPath, { recursive: true, force: true });
 		}
 	});
+
+	it('isolates in-place mutations and deepcopy in two_stage user plugins across incremental edits', async () => {
+		const rootPath = await mkdtemp(join(tmpdir(), 'beancount-lsp-tracked-stage2-'));
+		const probe = `
+import copy, datetime, json, os, sys
+from decimal import Decimal
+
+script_path, root = sys.argv[1], sys.argv[2]
+sys.path.insert(0, os.path.dirname(script_path))
+sys.path.insert(0, root)
+import beancheck
+from beancount import loader
+
+# Custom plugin that exercises every hostile mutation pattern:
+# 1) in-place entry.meta mutation
+# 2) in-place entry.postings mutation + posting.meta mutation
+# 3) in-place outer entries.append(...) out of chronological order
+# 4) copy.deepcopy(entry)
+# Toggleable via marker file so we verify mutations roll back cleanly and never leak!
+plugin_code = """
+import copy, datetime, os
+from decimal import Decimal
+from beancount.core import data, amount
+
+__plugins__ = ["mutating_plugin"]
+
+def mutating_plugin(entries, options_map):
+    marker = os.path.join(os.path.dirname(options_map["filename"]), "mutate.flag")
+    should_mutate = os.path.exists(marker)
+    errors = []
+    for e in list(entries):
+        if isinstance(e, data.Transaction) and e.narration == "seed":
+            # Verify prior run's mutation never leaked into cached entry!
+            assert "injected_by_plugin" not in e.meta, f"Leaked meta: {e.meta}"
+            assert len(e.postings) == 2, f"Leaked postings: {e.postings}"
+            assert "posting_tag" not in (e.postings[0].meta or {}), f"Leaked posting meta"
+            cloned = copy.deepcopy(e)
+            assert type(cloned.meta) is dict
+            assert type(cloned.postings) is list
+            if should_mutate:
+                e.meta["injected_by_plugin"] = "yes"
+                e.postings[0].meta["posting_tag"] = "mutated"
+                e.postings.append(
+                    data.Posting("Expenses:Fee", amount.Amount(Decimal("1.00"), "USD"), None, None, None, {})
+                )
+                e.postings.append(
+                    data.Posting("Assets:Cash", amount.Amount(Decimal("-1.00"), "USD"), None, None, None, {})
+                )
+                # Append an earlier-dated transaction IN PLACE (out of chronological order!)
+                early_txn = data.Transaction(
+                    data.new_metadata("<plugin>", 1),
+                    datetime.date(2020, 1, 2),
+                    "*",
+                    None,
+                    "early injected",
+                    data.EMPTY_SET,
+                    data.EMPTY_SET,
+                    [
+                        data.Posting("Expenses:Fee", amount.Amount(Decimal("2.00"), "USD"), None, None, None, {}),
+                        data.Posting("Assets:Cash", amount.Amount(Decimal("-2.00"), "USD"), None, None, None, {}),
+                    ],
+                )
+                entries.append(early_txn)
+    return entries, errors
+"""
+
+with open(os.path.join(root, "hostile_plugin.py"), "w", encoding="utf-8") as fh:
+    fh.write(plugin_code)
+
+main_path = os.path.join(root, "main.bean")
+txns_path = os.path.join(root, "txns.bean")
+marker_path = os.path.join(root, "mutate.flag")
+
+main_content = '\\n'.join([
+    'option "operating_currency" "USD"',
+    'plugin "hostile_plugin"',
+    '2020-01-01 open Assets:Cash USD',
+    '2020-01-01 open Expenses:Food USD',
+    '2020-01-01 open Expenses:Fee USD',
+    '2020-01-01 open Equity:Opening USD',
+    'include "txns.bean"',
+    '',
+])
+
+def make_txns(tail_amt):
+    lines = [
+        '2020-01-03 * "seed"',
+        '  Assets:Cash     100.00 USD',
+        '  Equity:Opening -100.00 USD',
+        '',
+        '2020-01-04 balance Assets:Cash 97.00 USD',
+        '',
+    ]
+    for i in range(1, 10):
+        lines.extend([
+            f'2020-02-{i:02d} * "meal {i}"',
+            '  Expenses:Food  1.00 USD',
+            '  Assets:Cash   -1.00 USD',
+            '',
+        ])
+    lines.extend([
+        '2020-03-01 * "tail edit"',
+        f'  Expenses:Food  {tail_amt} USD',
+        f'  Assets:Cash   -{tail_amt} USD',
+        '',
+    ])
+    return '\\n'.join(lines)
+
+def run_stock():
+    saved_eval = beancheck._engine.evaluate
+    beancheck._engine.evaluate = lambda *a, **kw: None
+    try:
+        return beancheck.run_beancheck(main_path, mode="full")
+    finally:
+        beancheck._engine.evaluate = saved_eval
+
+def norm(res):
+    out = dict(res)
+    if "general" in out and isinstance(out["general"], dict):
+        g = dict(out["general"])
+        for k in ("commodities", "tags", "links", "payees", "narrations"):
+            if k in g and isinstance(g[k], list):
+                g[k] = sorted(g[k])
+        if "accounts" in g and isinstance(g["accounts"], dict):
+            g["accounts"] = {
+                ak: {
+                    **av,
+                    "balance": sorted(av.get("balance", [])),
+                    "balance_incl_subaccounts": sorted(av.get("balance_incl_subaccounts", [])),
+                }
+                for ak, av in g["accounts"].items()
+            }
+        out["general"] = g
+    out["errors"] = sorted(out.get("errors", []), key=lambda x: (x.get("file", ""), x.get("line", 0), x.get("message", "")))
+    return out
+
+with open(main_path, "w", encoding="utf-8") as fh:
+    fh.write(main_content)
+with open(txns_path, "w", encoding="utf-8") as fh:
+    fh.write(make_txns("5.00"))
+with open(marker_path, "w", encoding="utf-8") as fh:
+    fh.write("1")
+
+loader.initialize(False)
+beancheck.install_incremental_parse_cache(stat_validate=True)
+
+# Run 1 (cold, mutating): seed gets -1 USD + early_txn -2 USD => balance on 2020-01-04 is 97.00 USD (0 errors!)
+r1 = beancheck.run_beancheck(main_path, mode="full")
+s1 = run_stock()
+
+# Run 2 (incremental tail edit, still mutating): cached seed must be clean before plugin runs again
+with open(txns_path, "w", encoding="utf-8") as fh:
+    fh.write(make_txns("6.00"))
+beancheck.invalidate_incremental_parse_cache([txns_path])
+r2 = beancheck.run_beancheck(main_path, mode="full")
+s2 = run_stock()
+
+# Run 3 (remove marker -> plugin stops mutating): balance on 2020-01-04 is now 100.00 USD != 97.00 USD!
+os.remove(marker_path)
+with open(txns_path, "w", encoding="utf-8") as fh:
+    fh.write(make_txns("7.00"))
+beancheck.invalidate_incremental_parse_cache([txns_path])
+r3 = beancheck.run_beancheck(main_path, mode="full")
+s3 = run_stock()
+
+print(json.dumps({
+    "r1_parity": norm(r1) == norm(s1) and len(r1["errors"]) == 0,
+    "r2_parity": norm(r2) == norm(s2) and len(r2["errors"]) == 0,
+    "r3_parity": norm(r3) == norm(s3) and len(r3["errors"]) == 1,
+    "pipeline_mode": beancheck._engine._state.pipeline_mode,
+}))
+`;
+
+		try {
+			const script = fileURLToPath(new URL('../../node/beancheck.py', import.meta.url));
+			const { stdout } = await execa(process.env['BEANCOUNT_PYTHON'] ?? 'python3', [
+				'-c',
+				probe,
+				script,
+				rootPath,
+			]);
+			const res = JSON.parse(stdout) as Record<string, unknown>;
+			expect(res).toEqual({
+				r1_parity: true,
+				r2_parity: true,
+				r3_parity: true,
+				pipeline_mode: 'two_stage',
+			});
+		} finally {
+			await rm(rootPath, { recursive: true, force: true });
+		}
+	});
 });
