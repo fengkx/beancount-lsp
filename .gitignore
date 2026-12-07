@@ -11,3 +11,4 @@ dist
 .vscode-test-web
 *.cpuprofile
 .pnpm-store/
+__pycache__
