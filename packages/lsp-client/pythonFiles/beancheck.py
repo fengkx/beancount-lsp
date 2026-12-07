@@ -1680,6 +1680,125 @@ class _Checkpoint:
         self.final_prefix_entries_count = final_prefix_entries_count
 
 
+def _decimal_equal_exact(a, b):
+    """Compare Decimals preserving exponent/precision (e.g. Decimal('1.0') != Decimal('1.00'))."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Decimal):
+        return a.as_tuple() == b.as_tuple()
+    return a == b
+
+
+def _amount_equal_exact(a, b):
+    if a is b:
+        return True
+    if a is None or b is None:
+        return a is b
+    if a != b:
+        return False
+    return _decimal_equal_exact(a.number, b.number)
+
+
+def _cost_equal_exact(a, b):
+    if a is b:
+        return True
+    if a is None or b is None:
+        return a is b
+    if type(a) is not type(b) or a != b:
+        return False
+    if hasattr(a, "number_per"):
+        # CostSpec
+        return _decimal_equal_exact(a.number_per, b.number_per) and _decimal_equal_exact(
+            a.number_total, b.number_total
+        )
+    if hasattr(a, "number"):
+        # Cost
+        return _decimal_equal_exact(a.number, b.number)
+    return True
+
+
+def _value_equal_exact(a, b):
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Decimal):
+        return a.as_tuple() == b.as_tuple()
+    if isinstance(a, amount_mod.Amount):
+        return a == b and _decimal_equal_exact(a.number, b.number)
+    if isinstance(a, dict):
+        if len(a) != len(b):
+            return False
+        for k, va in a.items():
+            if k not in b or not _value_equal_exact(va, b[k]):
+                return False
+        return True
+    if isinstance(a, (tuple, list)):
+        if len(a) != len(b):
+            return False
+        for va, vb in zip(a, b):
+            if not _value_equal_exact(va, vb):
+                return False
+        return True
+    if isinstance(a, (set, frozenset)):
+        if a != b:
+            return False
+        if any(isinstance(x, (Decimal, amount_mod.Amount)) for x in a):
+            return sorted(repr(x) for x in a) == sorted(repr(x) for x in b)
+        return True
+    return a == b
+
+
+def _entry_equal_exact(a, b):
+    """Compare two parsed Beancount entries while preserving Decimal scale/precision."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if a != b:
+        return False
+    if isinstance(a, Transaction):
+        if not _value_equal_exact(a.meta, b.meta):
+            return False
+        for pa, pb in zip(a.postings, b.postings):
+            if not _amount_equal_exact(pa.units, pb.units):
+                return False
+            if not _cost_equal_exact(pa.cost, pb.cost):
+                return False
+            if not _amount_equal_exact(pa.price, pb.price):
+                return False
+            if not _value_equal_exact(pa.meta, pb.meta):
+                return False
+        return True
+    if isinstance(a, Balance):
+        return (
+            _amount_equal_exact(a.amount, b.amount)
+            and _decimal_equal_exact(a.tolerance, b.tolerance)
+            and _value_equal_exact(a.meta, b.meta)
+        )
+    if isinstance(a, Price):
+        return _amount_equal_exact(a.amount, b.amount) and _value_equal_exact(
+            a.meta, b.meta
+        )
+    if isinstance(a, Custom):
+        return _value_equal_exact(a.values, b.values) and _value_equal_exact(
+            a.meta, b.meta
+        )
+    return _value_equal_exact(a.meta, b.meta)
+
+
+def _verify_document_files_with_snapshot(doc_entries, options_map):
+    """Run verify_document_files_exist and return (errors, exists_snapshot)."""
+    if not doc_entries:
+        return [], ()
+    _, doc_errors = documents_ops.verify_document_files_exist(doc_entries, options_map)
+    missing_ids = {id(err.entry) for err in doc_errors}
+    exists_snapshot = tuple(id(e) not in missing_ids for e in doc_entries)
+    return doc_errors, exists_snapshot
+
+
 class _LedgerState:
     """Cached state of the most recent evaluation for incremental reuse."""
 
@@ -1699,6 +1818,9 @@ class _LedgerState:
         "children_map",
         "all_known_accounts",
         "static_validation_errors",
+        "document_entries",
+        "document_exists_snapshot",
+        "booking_errors_count",
         "checkpoints",
         "checkpoint_dates",
         "final_entries",
@@ -1726,6 +1848,9 @@ class _LedgerState:
         self.children_map = {}
         self.all_known_accounts = frozenset()
         self.static_validation_errors = []
+        self.document_entries = ()
+        self.document_exists_snapshot = ()
+        self.booking_errors_count = 0
         self.checkpoints = []
         self.checkpoint_dates = []
         self.final_entries = []
@@ -1856,12 +1981,22 @@ class IncrementalLedgerEngine:
     def _can_reuse_identical(self, prev, entry_file, file_order, file_versions, load_errors):
         if prev is None or prev.entry_file != entry_file:
             return False
+        # Do not reuse final cached outputs for ledgers with external-state
+        # plugins (unknown custom plugins or configured `documents` directories).
+        if not prev.all_plugins_incremental:
+            return False
         if prev.file_order != file_order or prev.file_versions != file_versions:
             return False
         if len(prev.load_errors) != len(load_errors):
             return False
         for a, b in zip(prev.load_errors, load_errors):
             if a.message != b.message:
+                return False
+        if prev.document_entries:
+            cur_doc_exists = tuple(
+                os.path.exists(e.filename) for e in prev.document_entries
+            )
+            if cur_doc_exists != prev.document_exists_snapshot:
                 return False
         return True
 
@@ -1912,19 +2047,24 @@ class IncrementalLedgerEngine:
             new_entries = (
                 file_records[fn].non_price_entries if fn in file_records else ()
             )
-            if old_entries == new_entries:
-                continue
-
-            # Trim matching prefix and suffix to isolate exact changed entries.
+            # Trim matching prefix and suffix using Decimal-precision-aware comparison
+            # (since Decimal('1.0') == Decimal('1.00') in Python, but Beancount derives
+            # balancing tolerances from the Decimal exponent).
             lo = 0
             old_len = len(old_entries)
             new_len = len(new_entries)
             min_len = min(old_len, new_len)
-            while lo < min_len and old_entries[lo] == new_entries[lo]:
+            while lo < min_len and _entry_equal_exact(old_entries[lo], new_entries[lo]):
                 lo += 1
+            if lo == old_len and lo == new_len:
+                continue
             hi_old = old_len - 1
             hi_new = new_len - 1
-            while hi_old >= lo and hi_new >= lo and old_entries[hi_old] == new_entries[hi_new]:
+            while (
+                hi_old >= lo
+                and hi_new >= lo
+                and _entry_equal_exact(old_entries[hi_old], new_entries[hi_new])
+            ):
                 hi_old -= 1
                 hi_new -= 1
 
@@ -2082,9 +2222,22 @@ class IncrementalLedgerEngine:
         # Track per-checkpoint balances/errors from the last balance/pad stage.
         final_post_balances = None
         cp_final_balances = {d: None for d in cp_dates}
+        verified_doc_entries = ()
+        verified_doc_exists_snapshot = ()
 
         for step_idx, (plugin_name, plugin_config) in enumerate(plugins):
             if plugin_name == "beancount.ops.documents":
+                # Even without `option "documents"`, the built-in documents plugin still
+                # runs verify_document_files_exist on explicit Document directives.
+                verified_doc_entries = tuple(
+                    e for e in entries if isinstance(e, Document)
+                )
+                doc_errs, verified_doc_exists_snapshot = (
+                    _verify_document_files_with_snapshot(
+                        verified_doc_entries, options_map
+                    )
+                )
+                all_plugin_errors.extend(doc_errs)
                 continue
 
             elif plugin_name == "beancount.plugins.check_commodity":
@@ -2705,6 +2858,9 @@ class IncrementalLedgerEngine:
         state.children_map = children_map
         state.all_known_accounts = frozenset(all_known_accounts)
         state.static_validation_errors = static_val_errors
+        state.document_entries = verified_doc_entries
+        state.document_exists_snapshot = verified_doc_exists_snapshot
+        state.booking_errors_count = len(booking_errors_all)
         state.checkpoints = checkpoints
         state.checkpoint_dates = [cp.date for cp in checkpoints]
         state.final_entries = entries
@@ -2811,9 +2967,23 @@ class IncrementalLedgerEngine:
         has_cc = any(
             name == "beancount.plugins.check_commodity" for name, _ in prev.plugins
         )
-        if not has_cc and len(parse_errors) == len(prev_parse_errors) and all(
-            a.message == b.message and a.source == b.source
-            for a, b in zip(parse_errors, prev_parse_errors)
+        doc_errors = None
+        new_doc_snapshot = prev.document_exists_snapshot
+        doc_changed = False
+        if prev.document_entries:
+            doc_errors, new_doc_snapshot = _verify_document_files_with_snapshot(
+                prev.document_entries, prev.options_map
+            )
+            doc_changed = new_doc_snapshot != prev.document_exists_snapshot
+
+        if (
+            not has_cc
+            and not doc_changed
+            and len(parse_errors) == len(prev_parse_errors)
+            and all(
+                a.message == b.message and a.source == b.source
+                for a, b in zip(parse_errors, prev_parse_errors)
+            )
         ):
             prev.file_order = file_order
             prev.file_versions = tuple(file_records[fn].version for fn in file_order)
@@ -2821,16 +2991,28 @@ class IncrementalLedgerEngine:
             prev.load_errors = load_errors
             return prev
 
-        # Keep all non-parse/non-check_commodity errors verbatim; replace parse & cc errors.
+        # Keep all non-parse/non-check_commodity/non-document-existence errors verbatim;
+        # replace parse, document-existence, and check_commodity errors in original order.
         from beancount.plugins import check_commodity as cc_mod
 
         cc_error_types = (cc_mod.CheckCommodityError, cc_mod.ConfigError)
-        # Non-parse errors start after len(prev_parse_errors)
-        retained_errors = [
-            err
-            for err in prev.final_errors[len(prev_parse_errors) :]
-            if not isinstance(err, cc_error_types)
-        ]
+        prev_parse_len = len(prev_parse_errors)
+        booking_end = prev_parse_len + prev.booking_errors_count
+        retained_booking_errors = prev.final_errors[prev_parse_len:booking_end]
+        after_booking = prev.final_errors[booking_end:]
+        if doc_changed:
+            retained_after = [
+                err
+                for err in after_booking
+                if not isinstance(err, cc_error_types)
+                and not isinstance(err, documents_ops.DocumentError)
+            ]
+            refreshed_doc_errors = doc_errors or []
+        else:
+            retained_after = [
+                err for err in after_booking if not isinstance(err, cc_error_types)
+            ]
+            refreshed_doc_errors = []
         cc_errors = []
         if has_cc:
             all_price_occ = self._gather_all_price_occurrences(file_order, file_records)
@@ -2844,7 +3026,13 @@ class IncrementalLedgerEngine:
                             cfg,
                         )
                     )
-        all_errors = parse_errors + retained_errors + cc_errors
+        all_errors = (
+            parse_errors
+            + retained_booking_errors
+            + refreshed_doc_errors
+            + retained_after
+            + cc_errors
+        )
         error_list = self._format_error_list(
             all_errors, prev.final_entries, file_order, file_records, entry_file
         )
@@ -2852,6 +3040,7 @@ class IncrementalLedgerEngine:
         prev.file_versions = tuple(file_records[fn].version for fn in file_order)
         prev.file_records = file_records
         prev.load_errors = load_errors
+        prev.document_exists_snapshot = new_doc_snapshot
         prev.final_errors = all_errors
         if prev.diag_output_cache is not None:
             prev.diag_output_cache = {
@@ -2987,9 +3176,20 @@ class IncrementalLedgerEngine:
         children_map = prev.children_map
         all_known_accounts = prev.all_known_accounts
         extra_opened_in_suffix = False
+        verified_doc_entries = prev.document_entries
+        verified_doc_exists_snapshot = prev.document_exists_snapshot
 
         for step_idx, (plugin_name, plugin_config) in enumerate(plugins):
             if plugin_name == "beancount.ops.documents":
+                # Re-run verify_document_files_exist on the structural Document entries
+                # (any added/removed/edited Document entry triggers _build_full).
+                if verified_doc_entries:
+                    doc_errs, verified_doc_exists_snapshot = (
+                        _verify_document_files_with_snapshot(
+                            verified_doc_entries, options_map
+                        )
+                    )
+                    all_plugin_errors.extend(doc_errs)
                 continue
 
             elif plugin_name == "beancount.plugins.check_commodity":
@@ -3258,6 +3458,9 @@ class IncrementalLedgerEngine:
         state.children_map = children_map
         state.all_known_accounts = all_known_accounts
         state.static_validation_errors = prev.static_validation_errors
+        state.document_entries = verified_doc_entries
+        state.document_exists_snapshot = verified_doc_exists_snapshot
+        state.booking_errors_count = len(booking_errors_all)
         state.checkpoints = prev.checkpoints[: cp_idx + 1]
         state.checkpoint_dates = prev.checkpoint_dates[: cp_idx + 1]
         state.final_entries = final_entries
@@ -3351,9 +3554,18 @@ class IncrementalLedgerEngine:
         children_map = prev.children_map
         all_known_accounts = prev.all_known_accounts
         extra_opened_in_suffix = False
+        verified_doc_entries = prev.document_entries
+        verified_doc_exists_snapshot = prev.document_exists_snapshot
 
         for step_idx, (plugin_name, plugin_config) in enumerate(plugins):
             if plugin_name == "beancount.ops.documents":
+                if verified_doc_entries:
+                    doc_errs, verified_doc_exists_snapshot = (
+                        _verify_document_files_with_snapshot(
+                            verified_doc_entries, options_map
+                        )
+                    )
+                    all_plugin_errors.extend(doc_errs)
                 continue
 
             elif plugin_name == "beancount.plugins.check_commodity":
@@ -3988,6 +4200,9 @@ class IncrementalLedgerEngine:
         state.children_map = children_map
         state.all_known_accounts = all_known_accounts
         state.static_validation_errors = prev.static_validation_errors
+        state.document_entries = verified_doc_entries
+        state.document_exists_snapshot = verified_doc_exists_snapshot
+        state.booking_errors_count = len(booking_errors_all)
         state.checkpoints = all_checkpoints
         state.checkpoint_dates = [c.date for c in all_checkpoints]
         state.final_entries = final_entries

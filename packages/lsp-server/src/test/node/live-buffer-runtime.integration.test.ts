@@ -341,4 +341,143 @@ print(json.dumps(results))
 			await rm(rootPath, { recursive: true, force: true });
 		}
 	});
+
+	it('handles decimal precision changes, explicit document checks, and external-state cache invalidation', async () => {
+		const rootPath = await mkdtemp(join(tmpdir(), 'beancount-lsp-inc-edge-'));
+		const probe = `
+import datetime, json, runpy, sys
+from pathlib import Path
+from beancount import loader
+
+script, root_dir = sys.argv[1:3]
+ns = runpy.run_path(script)
+ns["install_incremental_parse_cache"](stat_validate=True)
+
+def stock_errors(path):
+    _, errors, _ = loader.load_file(path)
+    return [e.message for e in errors]
+
+def inc_errors(path):
+    return [e["message"] for e in ns["run_beancheck"](path, mode="full")["errors"]]
+
+results = {}
+
+# 1. Decimal precision change (1.0 -> 1.00) on 650-txn checkpointed ledger (tail + suffix trim)
+p1_dir = Path(root_dir) / "p1"
+p1_dir.mkdir()
+p1_main = p1_dir / "main.bean"
+header = 'option "operating_currency" "USD"\\n2020-01-01 open Assets:Cash USD\\n2020-01-01 open Expenses:Food USD\\n\\n'
+d0 = datetime.date(2020, 1, 2)
+base_txns = [
+    f'{d0 + datetime.timedelta(days=i)} * "t{i}"\\n  Expenses:Food  10.00 USD\\n  Assets:Cash  -10.00 USD\\n'
+    for i in range(649)
+]
+last_date = d0 + datetime.timedelta(days=649)
+txn_1_0 = f'{last_date} * "last"\\n  Expenses:Food  1.0 USD\\n  Assets:Cash  -1.04 USD\\n'
+txn_1_00 = f'{last_date} * "last"\\n  Expenses:Food  1.00 USD\\n  Assets:Cash  -1.04 USD\\n'
+
+p1_main.write_text(header + "".join(base_txns) + txn_1_0, encoding="utf-8")
+ns["clear_incremental_parse_cache"]()
+results["p1_initial_ok"] = inc_errors(str(p1_main)) == stock_errors(str(p1_main)) == []
+
+p1_main.write_text(header + "".join(base_txns) + txn_1_00, encoding="utf-8")
+ns["invalidate_incremental_parse_cache"]([str(p1_main)])
+p1_tail_got = inc_errors(str(p1_main))
+p1_tail_exp = stock_errors(str(p1_main))
+results["p1_tail_precision_match"] = p1_tail_got == p1_tail_exp and len(p1_tail_got) == 1
+
+# Suffix-trim precision change: change txn 640 while tail txn remains unchanged
+base_txns2 = list(base_txns)
+base_txns2[640] = base_txns2[640].replace("10.00 USD", "10.0 USD").replace("-10.0 USD", "-10.04 USD")
+p1_main.write_text(header + "".join(base_txns2) + txn_1_0, encoding="utf-8")
+ns["invalidate_incremental_parse_cache"]([str(p1_main)])
+_ = inc_errors(str(p1_main))
+base_txns3 = list(base_txns2)
+base_txns3[640] = base_txns3[640].replace("10.0 USD", "10.00 USD")
+p1_main.write_text(header + "".join(base_txns3) + txn_1_0, encoding="utf-8")
+ns["invalidate_incremental_parse_cache"]([str(p1_main)])
+p1_trim_got = inc_errors(str(p1_main))
+p1_trim_exp = stock_errors(str(p1_main))
+results["p1_suffix_trim_precision_match"] = p1_trim_got == p1_trim_exp and len(p1_trim_got) == 1
+
+# 2. Explicit document directive without option "documents" across cold, checkpoint resume, and external file changes
+p2_dir = Path(root_dir) / "p2"
+p2_dir.mkdir()
+p2_main = p2_dir / "main.bean"
+missing_pdf = p2_dir / "missing.pdf"
+doc_header = (
+    'option "operating_currency" "USD"\\n'
+    '2020-01-01 open Assets:Cash USD\\n'
+    '2020-01-01 open Expenses:Food USD\\n'
+    '2020-01-02 document Assets:Cash "missing.pdf"\\n\\n'
+)
+doc_txns = [
+    f'{datetime.date(2020, 1, 3) + datetime.timedelta(days=i)} * "t{i}"\\n  Expenses:Food  10.00 USD\\n  Assets:Cash  -10.00 USD\\n'
+    for i in range(650)
+]
+p2_main.write_text(doc_header + "".join(doc_txns), encoding="utf-8")
+ns["clear_incremental_parse_cache"]()
+doc_cold = inc_errors(str(p2_main))
+results["p2_cold_missing_doc"] = doc_cold == stock_errors(str(p2_main)) and any("File does not exist" in m for m in doc_cold)
+
+doc_txns[-1] = doc_txns[-1].replace("10.00", "20.00")
+p2_main.write_text(doc_header + "".join(doc_txns), encoding="utf-8")
+ns["invalidate_incremental_parse_cache"]([str(p2_main)])
+doc_resume = inc_errors(str(p2_main))
+results["p2_resume_missing_doc"] = doc_resume == stock_errors(str(p2_main)) and any("File does not exist" in m for m in doc_resume)
+
+missing_pdf.write_bytes(b"%PDF-1.4")
+results["p2_after_create_doc"] = inc_errors(str(p2_main)) == stock_errors(str(p2_main)) == []
+
+missing_pdf.unlink()
+doc_after_del = inc_errors(str(p2_main))
+results["p2_after_delete_doc"] = doc_after_del == stock_errors(str(p2_main)) and any("File does not exist" in m for m in doc_after_del)
+
+# 3. Configured option "documents" fallback must not reuse stale cached external file errors
+p3_dir = Path(root_dir) / "p3"
+p3_dir.mkdir()
+(p3_dir / "docs").mkdir()
+p3_main = p3_dir / "main.bean"
+p3_pdf = p3_dir / "missing.pdf"
+p3_main.write_text(
+    'option "operating_currency" "USD"\\n'
+    'option "documents" "docs"\\n'
+    '2020-01-01 open Assets:Cash USD\\n'
+    '2020-01-02 document Assets:Cash "missing.pdf"\\n',
+    encoding="utf-8",
+)
+ns["clear_incremental_parse_cache"]()
+p3_before = inc_errors(str(p3_main))
+results["p3_before_create"] = p3_before == stock_errors(str(p3_main)) and any("File does not exist" in m for m in p3_before)
+
+p3_pdf.write_bytes(b"%PDF-1.4")
+results["p3_after_create"] = inc_errors(str(p3_main)) == stock_errors(str(p3_main)) == []
+
+print(json.dumps(results))
+`;
+
+		try {
+			const script = fileURLToPath(new URL('../../node/beancheck.py', import.meta.url));
+			const { stdout } = await execa(process.env['BEANCOUNT_PYTHON'] ?? 'python3', [
+				'-c',
+				probe,
+				script,
+				rootPath,
+			]);
+			const res = JSON.parse(stdout) as Record<string, boolean>;
+			expect(res).toEqual({
+				p1_initial_ok: true,
+				p1_tail_precision_match: true,
+				p1_suffix_trim_precision_match: true,
+				p2_cold_missing_doc: true,
+				p2_resume_missing_doc: true,
+				p2_after_create_doc: true,
+				p2_after_delete_doc: true,
+				p3_before_create: true,
+				p3_after_create: true,
+			});
+		} finally {
+			await rm(rootPath, { recursive: true, force: true });
+		}
+	});
 });
