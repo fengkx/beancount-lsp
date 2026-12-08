@@ -64,6 +64,13 @@ export type CompiledAccountCandidate = {
 	partsLower: string[];
 	rootLower: string;
 	segmentInitialsLower: string;
+	segmentAcronymsLower?: string[];
+};
+
+export type FilterTextMeta = {
+	filterText: string;
+	lower: string;
+	tokensLower: string[];
 };
 
 export type AccountCompletionSnapshot = {
@@ -179,6 +186,17 @@ function mapsHaveDifferentCounts(
 	return false;
 }
 
+function computeSegmentAcronymLower(segmentRaw: string): string {
+	let out = '';
+	for (let i = 0; i < segmentRaw.length; i++) {
+		const code = segmentRaw.charCodeAt(i);
+		if ((code >= 0x41 && code <= 0x5A) || (code >= 0x30 && code <= 0x39)) {
+			out += segmentRaw[i]!.toLowerCase();
+		}
+	}
+	return out;
+}
+
 function compileAccountCandidates(accountsNames: readonly string[]): CompiledAccountCandidate[] {
 	return accountsNames.map((name) => {
 		const partsRaw = name.split(':');
@@ -189,6 +207,7 @@ function compileAccountCandidates(accountsNames: readonly string[]): CompiledAcc
 			partsLower,
 			rootLower: partsLower[0] || '',
 			segmentInitialsLower: partsLower.map(part => part[0] || '').join(''),
+			segmentAcronymsLower: partsRaw.map(computeSegmentAcronymLower),
 		};
 	});
 }
@@ -236,8 +255,8 @@ export class SymbolIndex {
 	// Pinyin filter configuration
 	private _enablePinyin: boolean = true;
 
-	// LRU cache for text to filter text mapping
-	private readonly _filterTextCache = new LRUMap<string, string>(1000);
+	// LRU cache for text to filter text & pre-tokenized metadata (sized for large ledgers)
+	private readonly _filterTextCache = new LRUMap<string, FilterTextMeta>(16384);
 
 	// Incremental per-file summaries & scoped aggregate caches
 	private readonly _fileSummaries = new Map<string, FileSymbolSummary>();
@@ -1001,6 +1020,31 @@ export class SymbolIndex {
 	}
 
 	/**
+	 * Gets filter text and pre-tokenized lowercase metadata for completion matching.
+	 */
+	public getFilterTextMeta(text: string): FilterTextMeta {
+		const cached = this._filterTextCache.get(text);
+		if (cached !== undefined) {
+			return cached;
+		}
+
+		let filterText: string;
+		if (this._enablePinyin) {
+			const asciiFilterText = createAsciiFilterText(text);
+			const pinyinFilterText = createFilterString(text, true);
+			filterText = `${asciiFilterText} ${pinyinFilterText}`;
+		} else {
+			filterText = createAsciiFilterText(text);
+		}
+
+		const lower = filterText.toLowerCase();
+		const tokensLower = lower.split(/\s+/).filter(Boolean);
+		const meta: FilterTextMeta = { filterText, lower, tokensLower };
+		this._filterTextCache.set(text, meta);
+		return meta;
+	}
+
+	/**
 	 * Gets filter text for a given text string.
 	 * Uses LRU caching to avoid repeated computation.
 	 * The filter text is computed based on the current pinyin filter setting.
@@ -1009,27 +1053,7 @@ export class SymbolIndex {
 	 * @returns Filter text string for completion matching
 	 */
 	public getFilterText(text: string): string {
-		// Check cache first
-		const cached = this._filterTextCache.get(text);
-		if (cached !== undefined) {
-			return cached;
-		}
-
-		// Compute filter text based on current pinyin setting
-		let filterText: string;
-		if (this._enablePinyin) {
-			// When pinyin is enabled, compute both ASCII and pinyin filter text
-			const asciiFilterText = createAsciiFilterText(text);
-			const pinyinFilterText = createFilterString(text, true);
-			filterText = `${asciiFilterText} ${pinyinFilterText}`;
-		} else {
-			// When pinyin is disabled, only compute ASCII filter text
-			filterText = createAsciiFilterText(text);
-		}
-
-		// Cache the result
-		this._filterTextCache.set(text, filterText);
-		return filterText;
+		return this.getFilterTextMeta(text).filterText;
 	}
 }
 

@@ -217,6 +217,9 @@ export async function addPayeesAndNarrations(
 		});
 	});
 
+	const getFilterTextMeta = typeof collector.symbolIndex.getFilterTextMeta === 'function'
+		? (label: string) => collector.symbolIndex.getFilterTextMeta(label)
+		: undefined;
 	const rankedCandidates = rankAndSortLabelItems({
 		items: candidates,
 		query,
@@ -224,6 +227,7 @@ export async function addPayeesAndNarrations(
 		getUsageCount: candidate => candidate.usageCount,
 		rankFn: rankTextMatchTier,
 		getFilterText: label => collector.symbolIndex.getFilterText(label),
+		getFilterTextMeta,
 	});
 
 	rankedCandidates.forEach((ranked, index) => {
@@ -254,6 +258,9 @@ export async function addTagCompletions(collector: CompletionCollector): Promise
 	]);
 	const query = collector.textCtx.tokenText.trim().toLowerCase();
 	const shouldAddPrefix = !collector.textCtx.afterHash;
+	const getFilterTextMeta = typeof collector.symbolIndex.getFilterTextMeta === 'function'
+		? (label: string) => collector.symbolIndex.getFilterTextMeta(label)
+		: undefined;
 	const rankedTags = rankAndSortLabelItems({
 		items: tags,
 		query,
@@ -261,6 +268,7 @@ export async function addTagCompletions(collector: CompletionCollector): Promise
 		getUsageCount: tag => usageCounts.get(tag) || 0,
 		rankFn: rankSymbolLikeMatchTier,
 		getFilterText: label => collector.symbolIndex.getFilterText(label),
+		getFilterTextMeta,
 	});
 	rankedTags.forEach(({ item: tag, usageCount }, index) => {
 		const detail = usageCount > 0 ? `(tag) | Used ${usageCount} time${usageCount === 1 ? '' : 's'}` : '(tag)';
@@ -286,6 +294,9 @@ export async function addCurrencyCompletions(collector: CompletionCollector): Pr
 		collector.symbolIndex.getCommodities(scopeUri),
 		collector.symbolIndex.getCommodityUsageCounts(scopeUri),
 	]);
+	const getFilterTextMeta = typeof collector.symbolIndex.getFilterTextMeta === 'function'
+		? (label: string) => collector.symbolIndex.getFilterTextMeta(label)
+		: undefined;
 	const rankedCurrencies = rankAndSortLabelItems({
 		items: currencies,
 		query,
@@ -293,6 +304,7 @@ export async function addCurrencyCompletions(collector: CompletionCollector): Pr
 		getUsageCount: currency => usageCounts.get(currency) || 0,
 		rankFn: rankSymbolLikeMatchTier,
 		getFilterText: label => collector.symbolIndex.getFilterText(label),
+		getFilterTextMeta,
 	});
 
 	rankedCurrencies.forEach(({ item: currency, usageCount }, index) => {
@@ -467,6 +479,9 @@ export async function addLinkCompletions(collector: CompletionCollector): Promis
 	]);
 	const query = collector.textCtx.tokenText.trim().toLowerCase();
 	const shouldAddPrefix = !collector.textCtx.afterCaret;
+	const getFilterTextMeta = typeof collector.symbolIndex.getFilterTextMeta === 'function'
+		? (label: string) => collector.symbolIndex.getFilterTextMeta(label)
+		: undefined;
 	const rankedLinks = rankAndSortLabelItems({
 		items: links,
 		query,
@@ -474,6 +489,7 @@ export async function addLinkCompletions(collector: CompletionCollector): Promis
 		getUsageCount: link => usageCounts.get(link) || 0,
 		rankFn: rankSymbolLikeMatchTier,
 		getFilterText: label => collector.symbolIndex.getFilterText(label),
+		getFilterTextMeta,
 	});
 	rankedLinks.forEach(({ item: link, usageCount }, index) => {
 		const detail = usageCount > 0 ? `(link) | Used ${usageCount} time${usageCount === 1 ? '' : 's'}` : '(link)';

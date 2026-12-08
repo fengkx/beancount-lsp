@@ -53,6 +53,8 @@ function filterEmptyDocumentSymbols(symbols: lsp.DocumentSymbol[]): lsp.Document
 }
 
 export class DocumentSymbolsFeature {
+	private readonly symbolsCache = new WeakMap<Parser.Tree, lsp.DocumentSymbol[]>();
+
 	constructor(
 		private readonly documents: DocumentStore,
 		private readonly trees: Trees,
@@ -83,8 +85,11 @@ export class DocumentSymbolsFeature {
 
 	private async getDocumentSymbols(document: TextDocument): Promise<lsp.DocumentSymbol[]> {
 		const symbols = await this.trees.withParseTree(document, tree => {
+			const cached = this.symbolsCache.get(tree);
+			if (cached) return cached;
+
 			const nodes = (type: string) => getRecoverableTopLevelNodes(tree, type);
-			return [
+			const computed = filterEmptyDocumentSymbols([
 				this.getTransactionSymbol(nodes('transaction')),
 				this.getCommodityDefinitionSymbol(nodes('commodity')),
 				this.getAccountDefinitionSymbol(nodes('open')),
@@ -98,13 +103,15 @@ export class DocumentSymbolsFeature {
 				this.getQueryDirectiveSymbol(nodes('query')),
 				this.getCustomDirectiveSymbol(nodes('custom')),
 				this.getIncludeDirectiveSymbol(nodes('include')),
-			].flat();
+			].flat());
+			this.symbolsCache.set(tree, computed);
+			return computed;
 		});
 		if (!symbols) {
 			logger.warn(`Failed to get parse tree for document: ${document.uri}`);
 			return [];
 		}
-		return filterEmptyDocumentSymbols(symbols);
+		return symbols;
 	}
 
 	private getTransactionSymbol(transactionNodes: readonly Parser.SyntaxNode[]): lsp.DocumentSymbol[] {

@@ -452,6 +452,8 @@ export class Parser {
 	}
 }
 
+const SIMPLE_NUMBER_LITERAL_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)$/;
+
 /**
  * Parses and evaluates a numeric expression string like "90.00 / 3" or "2 * 1.5"
  * @param expression The expression string to evaluate, or undefined
@@ -463,15 +465,25 @@ export function parseExpression(expression?: string): Big {
 	}
 
 	try {
-		// Trim the input and remove commas
-		const expr = expression.trim().replace(/,/g, '');
+		// Trim the input and remove commas only when present
+		let expr = expression.trim();
+		if (expr.includes(',')) {
+			expr = expr.replace(/,/g, '');
+		}
+
+		// Fast path for plain decimal literals (99%+ of Beancount amounts)
+		const fastCandidate = expr.charCodeAt(0) === 43 ? expr.slice(1) : expr;
+		if (SIMPLE_NUMBER_LITERAL_RE.test(fastCandidate)) {
+			return new Big(fastCandidate);
+		}
 
 		// Check for unbalanced parentheses
 		let openCount = 0;
 		let closeCount = 0;
-		for (const char of expr) {
-			if (char === '(') openCount++;
-			if (char === ')') closeCount++;
+		for (let i = 0; i < expr.length; i++) {
+			const code = expr.charCodeAt(i);
+			if (code === 40) openCount++;
+			else if (code === 41) closeCount++;
 		}
 		if (openCount !== closeCount) {
 			return new Big(0);
@@ -496,8 +508,16 @@ export function parseExpression(expression?: string): Big {
  */
 export function validateExpression(expression?: string): boolean {
 	if (!expression) return false;
-	const expr = expression.trim().replace(/,/g, '');
+	let expr = expression.trim();
+	if (expr.includes(',')) {
+		expr = expr.replace(/,/g, '');
+	}
 	if (!expr) return false;
+
+	const fastCandidate = expr.charCodeAt(0) === 43 ? expr.slice(1) : expr;
+	if (SIMPLE_NUMBER_LITERAL_RE.test(fastCandidate)) {
+		return true;
+	}
 
 	try {
 		const lexer = new Lexer(expr);

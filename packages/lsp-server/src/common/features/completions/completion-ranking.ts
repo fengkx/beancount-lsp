@@ -1,4 +1,4 @@
-import type { CompiledAccountCandidate } from '../symbol-index';
+import type { CompiledAccountCandidate, FilterTextMeta } from '../symbol-index';
 
 export type AccountSegmentMatchKind = 'exact' | 'prefix' | 'substring' | 'fuzzy';
 
@@ -49,25 +49,37 @@ function isSubsequence(needle: string, haystack: string): boolean {
 	return false;
 }
 
-export function rankTextMatchTier(query: string, label: string, filterText: string): number {
+export function rankTextMatchTier(
+	query: string,
+	label: string,
+	filterText: string,
+	filterMeta?: FilterTextMeta,
+): number {
 	const normalizedQuery = query.trim().toLowerCase();
 	if (!normalizedQuery) return 0;
 
 	const labelLower = label.toLowerCase();
-	const filter = filterText.toLowerCase();
-	const filterTokens = filter.split(/\s+/).filter(Boolean);
 	if (labelLower === normalizedQuery) return 6;
-	if (filterTokens.some(token => token === normalizedQuery)) return 5;
-	if (labelLower.startsWith(normalizedQuery) || filterTokens.some(token => token.startsWith(normalizedQuery))) {
-		return 4;
+
+	const filter = filterMeta ? filterMeta.lower : filterText.toLowerCase();
+	const filterTokens = filterMeta ? filterMeta.tokensLower : filter.split(/\s+/).filter(Boolean);
+
+	for (let i = 0; i < filterTokens.length; i++) {
+		if (filterTokens[i] === normalizedQuery) return 5;
+	}
+	if (labelLower.startsWith(normalizedQuery)) return 4;
+	for (let i = 0; i < filterTokens.length; i++) {
+		if (filterTokens[i]!.startsWith(normalizedQuery)) return 4;
 	}
 	if (labelLower.includes(normalizedQuery)) return 3;
 	if (filter.includes(normalizedQuery)) return 2;
-	if (
-		normalizedQuery.length >= 2
-		&& filterTokens.some(token => token.length >= normalizedQuery.length && isSubsequence(normalizedQuery, token))
-	) {
-		return 1;
+	if (normalizedQuery.length >= 2) {
+		for (let i = 0; i < filterTokens.length; i++) {
+			const token = filterTokens[i]!;
+			if (token.length >= normalizedQuery.length && isSubsequence(normalizedQuery, token)) {
+				return 1;
+			}
+		}
 	}
 	return 0;
 }
@@ -76,8 +88,13 @@ function normalizeSymbolLikeText(input: string): string {
 	return input.toLowerCase().replace(/[_\-./:\\s]/g, '');
 }
 
-export function rankSymbolLikeMatchTier(query: string, label: string, filterText: string): number {
-	const baseTier = rankTextMatchTier(query, label, filterText);
+export function rankSymbolLikeMatchTier(
+	query: string,
+	label: string,
+	filterText: string,
+	filterMeta?: FilterTextMeta,
+): number {
+	const baseTier = rankTextMatchTier(query, label, filterText, filterMeta);
 	const normalizedQuery = normalizeSymbolLikeText(query.trim());
 	if (!normalizedQuery) return baseTier;
 
@@ -87,7 +104,7 @@ export function rankSymbolLikeMatchTier(query: string, label: string, filterText
 	if (normalizedLabel.includes(normalizedQuery)) return Math.max(baseTier, 4);
 	if (isSubsequence(normalizedQuery, normalizedLabel)) return Math.max(baseTier, 3);
 
-	const normalizedFilter = normalizeSymbolLikeText(filterText);
+	const normalizedFilter = normalizeSymbolLikeText(filterMeta ? filterMeta.lower : filterText);
 	if (normalizedFilter.includes(normalizedQuery) || isSubsequence(normalizedQuery, normalizedFilter)) {
 		return Math.max(baseTier, 2);
 	}
@@ -103,22 +120,25 @@ export function rankAndSortLabelItems<T>(params: {
 	query: string;
 	getLabel: (item: T) => string;
 	getUsageCount: (item: T) => number;
-	rankFn: (query: string, label: string, filterText: string) => number;
+	rankFn: (query: string, label: string, filterText: string, filterMeta?: FilterTextMeta) => number;
 	getFilterText: (label: string) => string;
+	getFilterTextMeta?: (label: string) => FilterTextMeta;
 }): RankedLabelItem<T>[] {
-	const { items, query, getLabel, getUsageCount, rankFn, getFilterText } = params;
+	const { items, query, getLabel, getUsageCount, rankFn, getFilterText, getFilterTextMeta } = params;
 	const hasQuery = query.length > 0;
 	const ranked: RankedLabelItem<T>[] = [];
 
-	for (const item of items) {
+	for (let i = 0; i < items.length; i++) {
+		const item = items[i]!;
 		const label = getLabel(item);
 		const usageCount = getUsageCount(item);
 		if (!hasQuery) {
 			ranked.push({ item, label, usageCount, tier: 0 });
 			continue;
 		}
-		const filterText = getFilterText(label);
-		const tier = rankFn(query, label, filterText);
+		const meta = getFilterTextMeta ? getFilterTextMeta(label) : undefined;
+		const filterText = meta ? meta.filterText : getFilterText(label);
+		const tier = rankFn(query, label, filterText, meta);
 		if (tier <= 0) {
 			continue;
 		}
@@ -137,23 +157,27 @@ function scoreSegmentMatch(
 	querySegment: string,
 	accountSegment: string,
 	accountSegmentRaw?: string,
+	accountSegmentAcronymLower?: string,
 ): AccountSegmentMatchKind | null {
 	if (!querySegment) return null;
 	if (querySegment === accountSegment) return 'exact';
 	if (accountSegment.startsWith(querySegment)) return 'prefix';
 	if (accountSegment.includes(querySegment)) return 'substring';
 
-	if (accountSegmentRaw) {
-		const acronym = accountSegmentRaw
-			.split('')
-			.filter(ch => /[A-Z0-9]/.test(ch))
-			.join('')
-			.toLowerCase();
-		if (acronym) {
-			if (querySegment === acronym) return 'exact';
-			if (acronym.startsWith(querySegment)) return 'prefix';
-			if (acronym.includes(querySegment)) return 'substring';
+	let acronym = accountSegmentAcronymLower;
+	if (acronym === undefined && accountSegmentRaw) {
+		acronym = '';
+		for (let i = 0; i < accountSegmentRaw.length; i++) {
+			const code = accountSegmentRaw.charCodeAt(i);
+			if ((code >= 0x41 && code <= 0x5A) || (code >= 0x30 && code <= 0x39)) {
+				acronym += accountSegmentRaw[i]!.toLowerCase();
+			}
 		}
+	}
+	if (acronym) {
+		if (querySegment === acronym) return 'exact';
+		if (acronym.startsWith(querySegment)) return 'prefix';
+		if (acronym.includes(querySegment)) return 'substring';
 	}
 	return null;
 }
@@ -182,6 +206,7 @@ function findBestSegmentMatch(
 	accountPartsRaw: string[],
 	startIdx: number,
 	queryPart: string,
+	accountAcronymsLower?: string[],
 ): { index: number; endIndex: number; kind: AccountSegmentMatchKind } | null {
 	type MatchCandidate = { index: number; endIndex: number };
 	const firstMatchByKind: Partial<Record<AccountSegmentMatchKind, MatchCandidate>> = {};
@@ -200,7 +225,12 @@ function findBestSegmentMatch(
 	};
 
 	for (let i = startIdx; i < accountParts.length; i++) {
-		const kind = scoreSegmentMatch(queryPart, accountParts[i]!, accountPartsRaw[i]!);
+		const kind = scoreSegmentMatch(
+			queryPart,
+			accountParts[i]!,
+			accountPartsRaw[i]!,
+			accountAcronymsLower?.[i],
+		);
 		if (!kind) continue;
 		updateCandidate(kind, i, i);
 	}
@@ -352,7 +382,13 @@ function rankStructuredAccountQuery(
 	const queryTailIdx = normalizedQueryParts.length - 1;
 	for (let i = 1; i < normalizedQueryParts.length; i++) {
 		const queryPart = normalizedQueryParts[i]!;
-		const match = findBestSegmentMatch(account.partsLower, account.partsRaw, segmentStart, queryPart);
+		const match = findBestSegmentMatch(
+			account.partsLower,
+			account.partsRaw,
+			segmentStart,
+			queryPart,
+			account.segmentAcronymsLower,
+		);
 		if (!match) {
 			return null;
 		}
@@ -478,7 +514,13 @@ function rankRootAnchoredTailSubsequenceFallback(
 		return null;
 	}
 
-	const match = findBestSegmentMatch(account.partsLower, account.partsRaw, 1, tailQuery);
+	const match = findBestSegmentMatch(
+		account.partsLower,
+		account.partsRaw,
+		1,
+		tailQuery,
+		account.segmentAcronymsLower,
+	);
 	if (!match) {
 		return null;
 	}

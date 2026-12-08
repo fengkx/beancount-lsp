@@ -1,5 +1,5 @@
 import { pinyin } from 'pinyin-pro';
-import { getPinyinFirstLetters, processChineseSegment, segmentText } from './completions/chinese-pinyin';
+import { hasChineseChar, segmentText } from './completions/chinese-pinyin';
 
 /**
  * Creates filter strings for completion items
@@ -7,112 +7,109 @@ import { getPinyinFirstLetters, processChineseSegment, segmentText } from './com
  * This function generates multiple variations of the input text
  * to allow fuzzy searching with pinyin support for Chinese characters.
  *
- * Examples of filter variations generated:
- *
- * Example 1: "华夏恒生ETF联接A"
- * - Original: "华夏恒生etf联接a"
- * - Pinyin first letters + Latin: "hxhsetflja"
- * - Full pinyin: "hua xia heng sheng etf lian jie a"
- * - Segment-based variations: "huaxiahengsheng", "etf", "lianjie", "a"
- * - First letters only: "hxhslja"
- *
- * Example 2: "中证500ETF"
- * - Original: "中证500etf"
- * - Pinyin first letters + Latin: "zz500etf"
- * - Full pinyin: "zhong zheng 500 etf"
- * - Segment-based variations: "zhongzheng", "500", "etf"
- * - First letters only: "zzetf"
- *
- * Example 3: "招商银行App"
- * - Original: "招商银行app"
- * - Pinyin first letters + Latin: "zsyhapp"
- * - Full pinyin: "zhao shang yin hang app"
- * - Segment-based variations: "zhaoshangyinhang", "app"
- * - First letters only: "zsyha"
- *
  * @param text The text to create filter strings for
  * @param enablePinyin Whether to enable Chinese pinyin fuzzy filter
  * @returns Space-separated filter strings for the text
  */
+/** Fast path for pure non-Chinese text: avoids invoking pinyin-pro altogether. */
+function createAsciiFilterString(text: string, originalText: string): string {
+	const segments = segmentText(text);
+	const variations = new Set<string>([originalText]);
+	const wordFirstLetters: string[] = [];
+	for (let i = 0; i < segments.length; i++) {
+		const segment = segments[i]!;
+		if (segment.type === 'latin') {
+			const { variations: latinVars, firstLetters } = processLatinSegment(segment.text);
+			for (let j = 0; j < latinVars.length; j++) variations.add(latinVars[j]!);
+			for (let j = 0; j < firstLetters.length; j++) wordFirstLetters.push(firstLetters[j]!);
+		}
+	}
+	if (wordFirstLetters.length > 1) {
+		variations.add(wordFirstLetters.join(''));
+	}
+	return Array.from(variations).join(' ');
+}
+
+/**
+ * Adds short contiguous substrings (length 2..8) of `base` so partial mixed inputs
+ * such as `"hxetf"` match `"华夏ETF联接"`.
+ */
+function addSubsequencePatterns(variations: Set<string>, base: string): void {
+	const maxLen = Math.min(8, base.length);
+	for (let i = 0; i < base.length; i++) {
+		const maxEnd = Math.min(i + maxLen, base.length);
+		for (let j = i + 2; j <= maxEnd; j++) {
+			variations.add(base.substring(i, j));
+		}
+	}
+}
+
 export function createFilterString(text: string, enablePinyin: boolean = true): string {
 	if (!text) return '';
 
-	// Original text in lowercase
 	const originalText = text.toLowerCase();
-
-	// If pinyin is disabled, only return the original text
 	if (!enablePinyin) {
 		return originalText;
 	}
 
-	// Full pinyin conversion with spaces between each character's pinyin
-	const fullPinyin = pinyin(text, { toneType: 'none', type: 'array' })
-		.map(p => p.toLowerCase())
-		.join(' ');
+	if (!hasChineseChar(text)) {
+		return createAsciiFilterString(text, originalText);
+	}
 
-	// Enhanced first letter extraction with preserved non-Chinese characters
-	const enhancedFirstLetters = getPinyinFirstLetters(text);
-
-	// Segment the text by script type
+	// Single-pass segmentation & pinyin conversion: compute pinyin() once per Chinese segment
 	const segments = segmentText(text);
-
-	// Process segments to create diverse filter variations
+	const fullPinyinTokens: string[] = [];
 	const processedSegments: string[] = [];
 	const wordFirstLetters: string[] = [];
+	let enhancedFirstLetters = '';
 
-	// Process each segment based on its type
-	for (const segment of segments) {
+	for (let i = 0; i < segments.length; i++) {
+		const segment = segments[i]!;
 		if (segment.type === 'chinese') {
-			// Add Chinese-specific variations
-			const variations = processChineseSegment(segment.text);
-			processedSegments.push(...variations);
-
-			// Add first letters to wordFirstLetters array
-			for (const p of pinyin(segment.text, { toneType: 'none', type: 'array' })) {
-				if (p && p.length > 0) {
-					wordFirstLetters.push(p[0]!.toLowerCase());
+			const pyArr = pinyin(segment.text, { toneType: 'none', type: 'array' });
+			let segFull = '';
+			let segInitials = '';
+			for (let j = 0; j < pyArr.length; j++) {
+				const p = pyArr[j]!.toLowerCase();
+				if (p.length > 0) {
+					fullPinyinTokens.push(p);
+					segFull += p;
+					const ch0 = p[0]!;
+					segInitials += ch0;
+					wordFirstLetters.push(ch0);
 				}
 			}
+			if (segFull) processedSegments.push(segFull);
+			if (segInitials) {
+				processedSegments.push(segInitials);
+				enhancedFirstLetters += segInitials;
+			}
 		} else if (segment.type === 'latin') {
-			// Add Latin-specific variations
 			const { variations, firstLetters } = processLatinSegment(segment.text);
-			processedSegments.push(...variations);
-			wordFirstLetters.push(...firstLetters);
+			for (let j = 0; j < variations.length; j++) processedSegments.push(variations[j]!);
+			for (let j = 0; j < firstLetters.length; j++) wordFirstLetters.push(firstLetters[j]!);
+			const lowerLatin = segment.text.toLowerCase();
+			enhancedFirstLetters += lowerLatin;
+			fullPinyinTokens.push(lowerLatin);
+		} else if (segment.type === 'other' && segment.text.trim()) {
+			enhancedFirstLetters += segment.text;
 		}
 	}
 
-	// Generate combined first letters of all segments
+	const fullPinyin = fullPinyinTokens.join(' ');
 	const combinedFirstLetters = wordFirstLetters.join('');
 
-	// Create partial match patterns (subsequences) for better fuzzy matching
-	const partialMatches: string[] = [];
-
-	// Generate subsequences of reasonable length (max 8 chars)
-	// This helps match partial inputs like "hxetf" for "华夏ETF联接"
-	const maxSubsequenceLength = Math.min(8, enhancedFirstLetters.length);
-	for (let i = 0; i < enhancedFirstLetters.length; i++) {
-		for (let j = i + 2; j <= i + maxSubsequenceLength && j <= enhancedFirstLetters.length; j++) {
-			const subsequence = enhancedFirstLetters.substring(i, j);
-			if (subsequence.length >= 2) {
-				partialMatches.push(subsequence);
-			}
-		}
+	const uniqueVariations = new Set<string>();
+	uniqueVariations.add(originalText);
+	if (enhancedFirstLetters) uniqueVariations.add(enhancedFirstLetters);
+	if (fullPinyin) uniqueVariations.add(fullPinyin);
+	if (combinedFirstLetters) uniqueVariations.add(combinedFirstLetters);
+	for (let i = 0; i < processedSegments.length; i++) {
+		uniqueVariations.add(processedSegments[i]!);
 	}
+	addSubsequencePatterns(uniqueVariations, enhancedFirstLetters);
 
-	// Combine all filter variations, removing duplicates
-	const allVariations = [
-		originalText,
-		enhancedFirstLetters,
-		fullPinyin,
-		combinedFirstLetters,
-		...processedSegments,
-		...partialMatches,
-	];
-
-	// Remove duplicates before joining
-	const uniqueVariations = Array.from(new Set(allVariations));
-
-	return uniqueVariations.join(' ');
+	return Array.from(uniqueVariations).join(' ');
 }
 
 /**

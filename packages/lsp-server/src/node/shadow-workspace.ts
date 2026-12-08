@@ -19,6 +19,7 @@ export class ShadowWorkspace {
 	private mainFileUri?: string;
 	private readonly runtimeToSource = new Map<string, string>();
 	private readonly sourceToRuntime = new Map<string, string>();
+	private readonly ensuredDirs = new Set<string>();
 
 	async reset(snapshot: SourceSnapshot): Promise<void> {
 		await this.ensureSessionRoot();
@@ -31,6 +32,8 @@ export class ShadowWorkspace {
 		await mkdir(this.contextRoot, { recursive: true, mode: 0o700 });
 		this.runtimeToSource.clear();
 		this.sourceToRuntime.clear();
+		this.ensuredDirs.clear();
+		this.ensuredDirs.add(this.contextRoot);
 		for (const file of snapshot.files.values()) await this.writeSourceFile(file);
 	}
 
@@ -93,7 +96,11 @@ export class ShadowWorkspace {
 
 	private async writeSourceFile(file: SourceFileSnapshot): Promise<void> {
 		const runtimePath = this.runtimePathFor(file.uri);
-		await mkdir(dirname(runtimePath), { recursive: true, mode: 0o700 });
+		const parentDir = dirname(runtimePath);
+		if (!this.ensuredDirs.has(parentDir)) {
+			await mkdir(parentDir, { recursive: true, mode: 0o700 });
+			this.ensuredDirs.add(parentDir);
+		}
 		const text = this.rewriteIncludes(file.uri, file.text);
 		const tempPath = `${runtimePath}.tmp-${process.pid}-${Date.now()}`;
 		await writeFile(tempPath, text, { encoding: 'utf8', mode: 0o600 });
@@ -104,7 +111,7 @@ export class ShadowWorkspace {
 	}
 
 	private rewriteIncludes(sourceUri: string, text: string): string {
-		if (!this.originalRoot || !this.contextRoot) return text;
+		if (!this.originalRoot || !this.contextRoot || !text.includes('include')) return text;
 		const sourceDirectory = dirname(fileURLToPath(sourceUri));
 		INCLUDE_PATTERN.lastIndex = 0;
 		return text.replace(INCLUDE_PATTERN, (_whole, prefix: string, target: string, suffix: string) => {
@@ -158,6 +165,7 @@ export class ShadowWorkspace {
 		this.mainFileUri = undefined;
 		this.runtimeToSource.clear();
 		this.sourceToRuntime.clear();
+		this.ensuredDirs.clear();
 	}
 
 	private static async cleanupOldSessions(): Promise<void> {

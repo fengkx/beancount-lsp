@@ -14,6 +14,7 @@ import {
 	RuntimeEvaluationState,
 } from '../common/features/types';
 import { globalEventBus, GlobalEvents, LedgerContextEvent } from '../common/utils/event-bus';
+import { SubaccountBalanceIndex } from '../common/utils/subaccount-index';
 import { onDidChangeWatchedFiles } from '../common/utils/watched-files';
 import type { BeancheckMode } from './beancount-worker-client';
 import { BeancountWorkerClient } from './beancount-worker-client';
@@ -59,6 +60,7 @@ class BeancountBrowserManager implements RealBeancountManager {
 	/** Stale derived data kept for SWR while revalidating full beancheck. */
 	private staleDerivedResult: BeancheckDerivedResult | null = null;
 	private padFileCache = new Map<string, Record<string, Amount[]> | null>();
+	private readonly subaccountIndex = new SubaccountBalanceIndex();
 	private logger = new Logger('BeancountBrowserManager');
 	private workerClient: BeancountWorkerClient | null = null;
 	private enabledMode: BrowserBeancountMode = 'off';
@@ -67,7 +69,7 @@ class BeancountBrowserManager implements RealBeancountManager {
 	private lastFileSnapshot = new Map<string, string>();
 	private configDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 	private static readonly CONFIG_DEBOUNCE_MS = 500;
-	private static readonly SYNC_FLUSH_DEBOUNCE_MS = 50;
+	private static readonly SYNC_FLUSH_DEBOUNCE_MS = 120;
 	private static readonly FULL_IDLE_DEBOUNCE_MS = 200;
 	private static readonly WATCHED_FILES_FULL_DEBOUNCE_MS = 200;
 	private inputGeneration = 0;
@@ -378,8 +380,10 @@ class BeancountBrowserManager implements RealBeancountManager {
 	}
 
 	private scheduleSyncFlush(): void {
+		// Trailing-edge debounce: coalesce rapid typing bursts into a single worker sync
+		// instead of transferring the full file buffer every 50ms while the user is still typing.
 		if (this.syncFlushTimer) {
-			return;
+			clearTimeout(this.syncFlushTimer);
 		}
 		this.syncFlushTimer = setTimeout(() => {
 			this.syncFlushTimer = null;
@@ -699,21 +703,11 @@ class BeancountBrowserManager implements RealBeancountManager {
 	}
 
 	getSubaccountBalances(account: string): Map<string, Amount[]> {
-		const accounts = this.effectiveDerivedResult?.general?.accounts;
-		const subaccounts = new Map<string, Amount[]>();
-		if (!accounts) {
-			return subaccounts;
-		}
-		const prefix = account + ':';
-		for (const [candidateAccount, value] of Object.entries(accounts)) {
-			if (!candidateAccount.startsWith(prefix) && !(candidateAccount === account)) {
-				continue;
-			}
-			const details = value as AccountDetails;
-			const balances = details.balance.map(balanceStr => this.parseAmountString(balanceStr));
-			subaccounts.set(candidateAccount, balances);
-		}
-		return subaccounts;
+		return this.subaccountIndex.getSubaccountBalances(
+			this.effectiveDerivedResult?.general?.accounts,
+			account,
+			balanceStr => this.parseAmountString(balanceStr),
+		);
 	}
 
 	getPadAmounts(filePath: string, line: number): Amount[] | null {

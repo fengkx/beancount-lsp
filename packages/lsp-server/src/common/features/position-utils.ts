@@ -237,6 +237,59 @@ export async function getPopTagAtPosition(
 	}) ?? null;
 }
 
+export type HoverSymbolMatch =
+	| { kind: 'account'; value: string; range: lsp.Range }
+	| { kind: 'tag'; value: string; range: lsp.Range }
+	| { kind: 'commodity'; value: string; range: lsp.Range };
+
+/**
+ * Resolves account / tag / commodity hover target and its range in a single parse-tree lookup.
+ */
+export async function getHoverSymbolAtPosition(
+	trees: Trees,
+	document: TextDocument,
+	position: lsp.Position,
+): Promise<HoverSymbolMatch | null> {
+	return await readNodeAtPosition(trees, document, position, node => {
+		const range: lsp.Range = node
+			? asLspRange(node)
+			: {
+				start: position,
+				end: { line: position.line, character: position.character + 1 },
+			};
+		if (!node) return null;
+
+		const nodeText = node.text;
+		if (node.type === 'account' || isAccountLike(nodeText, document.uri)) {
+			return { kind: 'account', value: nodeText, range };
+		}
+		const accountNode = getNodeOrParentOfType(node, 'account');
+		if (accountNode) {
+			return { kind: 'account', value: accountNode.text, range };
+		}
+
+		const tagNode = getNodeOrParentOfType(node, 'tag');
+		if (tagNode) {
+			return { kind: 'tag', value: stripPrefix(tagNode.text, '#'), range };
+		}
+		if (nodeText.startsWith('#')) {
+			return { kind: 'tag', value: stripPrefix(nodeText, '#'), range };
+		}
+
+		if (node.type === 'currency') {
+			return { kind: 'commodity', value: nodeText, range };
+		}
+		if (node.parent?.type === 'currency') {
+			return { kind: 'commodity', value: node.parent.text, range };
+		}
+		if (isCurrencyLike(nodeText)) {
+			return { kind: 'commodity', value: nodeText, range };
+		}
+
+		return null;
+	}) ?? null;
+}
+
 /**
  * Extracts the link name at the given position
  */
