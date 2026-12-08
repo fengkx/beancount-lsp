@@ -74,4 +74,42 @@ describe('DataStore.replaceAsync', () => {
 		expect(await store.findAsync({ _uri: 'a' })).toEqual([]);
 		expect(await store.countAsync()).toBe(1);
 	});
+
+	it('intersects multiple equality indices and range bounds accurately', async () => {
+		type WorkspaceSymbol = StoredSymbol & { _workspace: string };
+		const store = new DataStore<WorkspaceSymbol>();
+		store.ensureIndexAsync('_uri');
+		store.ensureIndexAsync('_workspace');
+		store.ensureIndexAsync('s');
+		store.ensureIndexAsync('name');
+
+		await store.insertAsync([
+			{ _uri: 'w1/a', _workspace: 'w1', s: 1, name: 'USD', range: [1] },
+			{ _uri: 'w1/b', _workspace: 'w1', s: 2, name: 'USD', range: [2] },
+			{ _uri: 'w1/c', _workspace: 'w1', s: 3, name: 'EUR', range: [3] },
+			{ _uri: 'w2/a', _workspace: 'w2', s: 1, name: 'USD', range: [4] },
+		]);
+
+		const exact = await store.findAsync({ _workspace: 'w1', s: 1, name: 'USD' });
+		expect(exact.map(d => d._uri)).toEqual(['w1/a']);
+
+		const empty = await store.findAsync({ _workspace: 'w1', s: 1, name: 'JPY' });
+		expect(empty).toEqual([]);
+
+		const ranged = await store.findAsync({ _workspace: 'w1', s: { $gte: 2, $lte: 3 } });
+		expect(ranged.map(d => d._uri).sort()).toEqual(['w1/b', 'w1/c']);
+	});
+
+	it('backfills index when ensureIndexAsync is called after insert', async () => {
+		const store = new DataStore<StoredSymbol>();
+		await store.insertAsync([
+			{ _uri: 'a', s: 1, name: 'alpha', range: [1] },
+			{ _uri: 'b', s: 2, name: 'beta', range: [2] },
+		]);
+
+		store.ensureIndexAsync('name');
+		const found = await store.findAsync({ name: 'beta' });
+		expect(found).toHaveLength(1);
+		expect(found[0]?._uri).toBe('b');
+	});
 });

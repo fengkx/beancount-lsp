@@ -7,6 +7,7 @@ export const factory: IStorageFactory<unknown> = {
 		const db = new Db<T>({});
 
 		db.ensureIndexAsync('_uri');
+		db.ensureIndexAsync('_workspace');
 		db.ensureIndexAsync(SymbolKey.TYPE);
 		db.ensureIndexAsync('name');
 

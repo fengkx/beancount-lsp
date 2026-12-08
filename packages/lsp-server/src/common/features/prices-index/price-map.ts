@@ -10,6 +10,55 @@ import { SymbolIndex } from '../symbol-index';
 // 创建日志记录器
 const logger = new Logger('price-map');
 
+const SIMPLE_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
+const SIMPLE_COMMA_DECIMAL_RE = /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/;
+
+function normalizeDate(date: string): string {
+	return date.includes('/') ? date.replaceAll('/', '-') : date;
+}
+
+function formatDateYmd(date: Date): string {
+	const year = date.getFullYear();
+	const month = String(date.getMonth() + 1).padStart(2, '0');
+	const day = String(date.getDate()).padStart(2, '0');
+	return `${year}-${month}-${day}`;
+}
+
+/**
+ * Binary search on an array sorted by `date` DESCENDING (newest first, preserving
+ * declaration order for ties). Returns the first entry with `entry.date <= targetDate`.
+ */
+function findFirstAtOrBeforeDate<T extends { date: string }>(
+	sortedDesc: readonly T[],
+	targetDate: string,
+): T | undefined {
+	let lo = 0;
+	let hi = sortedDesc.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (sortedDesc[mid]!.date > targetDate) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return lo < sortedDesc.length ? sortedDesc[lo] : undefined;
+}
+
+function parsePriceAmountFast(rawAmount: string): { amount: string; rate: Big } {
+	if (SIMPLE_DECIMAL_RE.test(rawAmount)) {
+		const rate = new Big(rawAmount);
+		return { amount: rate.toString(), rate };
+	}
+	if (SIMPLE_COMMA_DECIMAL_RE.test(rawAmount)) {
+		const cleaned = rawAmount.replaceAll(',', '');
+		const rate = new Big(cleaned);
+		return { amount: rate.toString(), rate };
+	}
+	const rate = parseExpression(rawAmount);
+	return { amount: rate.toString(), rate };
+}
+
 interface PriceDeclaration {
 	name: string;
 	date: string;
@@ -21,12 +70,33 @@ interface PriceConversionPath {
 	rate: Big;
 }
 
-// 用于表示货币转换图的边
-interface ConversionEdge {
-	from: string;
-	to: string;
+interface IndexedPriceEntry {
+	date: string; // normalized YYYY-MM-DD
+	rawDate: string; // original date string
+	name: string;
+	amount: string;
 	rate: Big;
-	date: string;
+	currency: string;
+}
+
+interface IndexedConversionEdge {
+	date: string; // normalized YYYY-MM-DD (or "")
+	rate: Big | null;
+	inverseOf?: Big;
+}
+
+function resolveEdgeRate(edge: IndexedConversionEdge): Big {
+	if (edge.rate === null) {
+		edge.rate = new Big(1).div(edge.inverseOf!);
+	}
+	return edge.rate;
+}
+
+interface ScopePriceIndex {
+	byCommodity: Map<string, IndexedPriceEntry[]>;
+	directEdges: Map<string, Map<string, IndexedConversionEdge[]>>;
+	allCurrencies: string[];
+	adjacency: Map<string, Set<string>>;
 }
 
 // 用于基准货币和目标货币对
@@ -40,20 +110,12 @@ class BellmanFord {
 	private table: Map<string, [Big, string | null]> = new Map();
 	private searched = false;
 
-	/**
-	 * Initialize the Bellman-Ford algorithm
-	 * @param allNodes All currency nodes in the graph
-	 * @param edges Map of edges from each currency to its targets
-	 * @param getRate Function to get the conversion rate between two currencies
-	 * @param start Start currency
-	 */
 	constructor(
 		private readonly allNodes: string[],
 		private readonly edges: Map<string, Set<string>>,
 		private readonly getRate: (baseQuote: BaseQuote) => Big | null,
 		private readonly start: string,
 	) {
-		// Initialize distance table
 		for (const node of allNodes) {
 			// Use 0 to represent infinity (since we're finding max path, not min path)
 			this.table.set(node, [new Big(0), null]);
@@ -62,11 +124,6 @@ class BellmanFord {
 		this.table.set(start, [new Big(1), null]);
 	}
 
-	/**
-	 * Get the path from start to the given end node
-	 * @param endNode End node
-	 * @returns Array of currencies forming the path
-	 */
 	getPath(endNode: string): string[] {
 		if (!this.searched) {
 			this.search();
@@ -76,7 +133,6 @@ class BellmanFord {
 		let current = this.table.get(endNode);
 
 		while (current && current[1] !== null && current[1] !== this.start) {
-			// Check for cycles
 			if (result.includes(current[1])) {
 				return result.reverse();
 			}
@@ -85,34 +141,27 @@ class BellmanFord {
 			current = this.table.get(current[1]);
 		}
 
-		// Add the start node
 		if (current && current[1] !== null) {
 			result.push(current[1]);
 		}
 
-		// Reverse the result to get path from start to end
 		return result.reverse();
 	}
 
-	/**
-	 * Update the distance table with one iteration of Bellman-Ford
-	 * @returns True if any distances were updated
-	 */
 	updateTable(): boolean {
 		let updated = false;
 
 		for (const fromNode of this.allNodes) {
 			const fromEntry = this.table.get(fromNode);
 			if (!fromEntry || fromEntry[0].eq(0)) {
-				// Skip nodes with infinite distance
 				continue;
 			}
 
 			const fromValue = fromEntry[0];
-			const toNodes = this.edges.get(fromNode) || new Set<string>();
+			const toNodes = this.edges.get(fromNode);
+			if (!toNodes) continue;
 
 			for (const toNode of toNodes) {
-				// Skip if this is the start node
 				if (toNode === this.start) {
 					continue;
 				}
@@ -129,15 +178,12 @@ class BellmanFord {
 					continue;
 				}
 
-				// Check if the new path is better
 				if (toEntry[0].eq(0) || targetValue.minus(toEntry[0]).abs().gt(0.001)) {
-					// Check for existing path to avoid cycles
 					const existingPath = this.getPath(toNode);
 					if (existingPath.includes(fromNode)) {
 						continue;
 					}
 
-					// Update the table
 					this.table.set(toNode, [targetValue, fromNode]);
 					updated = true;
 				}
@@ -147,10 +193,6 @@ class BellmanFord {
 		return updated;
 	}
 
-	/**
-	 * Run the Bellman-Ford algorithm to find the optimal conversion paths
-	 * @returns The distance table
-	 */
 	search(): Map<string, [Big, string | null]> {
 		if (this.searched) {
 			return this.table;
@@ -161,7 +203,6 @@ class BellmanFord {
 		let iterations = 0;
 		const maxIterations = this.allNodes.length - 1;
 
-		// Run Bellman-Ford algorithm
 		while (updated && iterations < maxIterations) {
 			updated = this.updateTable();
 			iterations++;
@@ -179,20 +220,30 @@ export class PriceMap {
 	private allowedCurrencies: Set<string> | null = null;
 	private scopedAllowedCurrencies = new Map<string, Set<string> | null>();
 
-	// 直接使用Map存储转换图，不使用SWR缓存
-	private conversionGraphs = new Map<string, Map<string, ConversionEdge[]>>();
-	private lastConversionGraphUpdates = new Map<string, number>();
+	// Per-scope indexed price graph (built once per actual price change, queried in O(1)/O(log K))
+	private priceIndexes = new Map<string, ScopePriceIndex>();
+	private priceIndexUpdatedAt = new Map<string, number>();
+	private priceIndexBuilds = new Map<string, Promise<ScopePriceIndex>>();
 	private readonly GRAPH_CACHE_TTL = 5 * 60 * 1000; // 5分钟缓存过期时间
+	private cacheEpoch = 0;
 
-	// 直接使用Map存储转换路径，不使用SWR缓存
+	// Conversion path cache per scope
 	private conversionPathCaches = new Map<string, Map<string, Map<string, PriceConversionPath>>>();
+	private unsubscribePricesChanged?: () => void;
 
 	constructor(
 		private readonly symbolIndex: SymbolIndex,
 		private readonly trees: Trees,
 		private readonly documents: DocumentStore,
 	) {
-		// 不再需要初始化SwrCache
+		this.unsubscribePricesChanged = this.symbolIndex.onPricesChanged?.((scopeKeys) => {
+			this.invalidateScopes(scopeKeys);
+		});
+	}
+
+	dispose(): void {
+		this.unsubscribePricesChanged?.();
+		this.unsubscribePricesChanged = undefined;
 	}
 
 	/**
@@ -203,12 +254,11 @@ export class PriceMap {
 		if (scopeUri) {
 			const scopeKey = this.getScopeKey(scopeUri);
 			this.scopedMainCurrencies.set(scopeKey, currency || null);
-			this.invalidateConversionCaches();
+			this.invalidateConversionCaches(scopeKey);
 			return;
 		}
 		if (this.mainCurrency !== currency) {
 			this.mainCurrency = currency;
-			// Clear conversion caches when main currency changes
 			this.invalidateConversionCaches();
 		}
 	}
@@ -219,48 +269,47 @@ export class PriceMap {
 	 */
 	setAllowedCurrencies(currencies: string[], scopeUri?: string): void {
 		if (scopeUri) {
+			const scopeKey = this.getScopeKey(scopeUri);
 			this.scopedAllowedCurrencies.set(
-				this.getScopeKey(scopeUri),
+				scopeKey,
 				currencies.length > 0 ? new Set(currencies) : null,
 			);
-			this.invalidateConversionCaches();
+			this.invalidateConversionCaches(scopeKey);
 			return;
 		}
-		// Convert to Set for faster lookups
 		this.allowedCurrencies = currencies.length > 0 ? new Set(currencies) : null;
-		// Clear conversion caches when allowed currencies change
 		this.invalidateConversionCaches();
 	}
 
-	/**
-	 * Check if a commodity should be included in conversion calculations
-	 * @param commodity The commodity code to check
-	 * @returns True if the commodity should be included in conversions
-	 */
 	private isCurrencyAllowed(commodity: string, scopeUri?: string): boolean {
 		const allowed = scopeUri && this.scopedAllowedCurrencies.has(this.getScopeKey(scopeUri))
 			? this.scopedAllowedCurrencies.get(this.getScopeKey(scopeUri)) ?? null
 			: this.allowedCurrencies;
-		// If no allowed currencies are specified, all commodities are allowed
 		if (!allowed) {
 			return true;
 		}
-
-		// Only include commodities in the allowed currencies set
 		return allowed.has(commodity);
 	}
 
-	/**
-	 * Invalidates conversion-related caches
-	 */
-	private invalidateConversionCaches(): void {
-		this.conversionGraphs.clear();
-		this.lastConversionGraphUpdates.clear();
+	private invalidateConversionCaches(scopeKey?: string): void {
+		this.cacheEpoch++;
+		if (scopeKey) {
+			this.priceIndexes.delete(scopeKey);
+			this.priceIndexUpdatedAt.delete(scopeKey);
+			this.priceIndexBuilds.delete(scopeKey);
+			this.conversionPathCaches.delete(scopeKey);
+			return;
+		}
+		this.priceIndexes.clear();
+		this.priceIndexUpdatedAt.clear();
+		this.priceIndexBuilds.clear();
 		this.conversionPathCaches.clear();
 	}
 
 	private getScopeKey(scopeUri?: string): string {
-		return scopeUri ? this.symbolIndex.getWorkspaceForUri(scopeUri) ?? scopeUri : '__global__';
+		if (!scopeUri) return 'global';
+		const workspace = this.symbolIndex.getWorkspaceForUri?.(scopeUri);
+		return workspace ? `workspace:${workspace}` : `uri:${scopeUri}`;
 	}
 
 	/**
@@ -272,12 +321,9 @@ export class PriceMap {
 		if (scopeKey && this.scopedMainCurrencies.has(scopeKey)) {
 			return this.scopedMainCurrencies.get(scopeKey) ?? this.getMostUsedCurrency(scopeUri);
 		}
-		// If main currency is already set, return it directly
 		if (this.mainCurrency) {
 			return this.mainCurrency;
 		}
-
-		// Otherwise, use the most frequently used currency as default
 		return this.getMostUsedCurrency(scopeUri);
 	}
 
@@ -287,106 +333,93 @@ export class PriceMap {
 	 */
 	async getMostUsedCurrency(scopeUri?: string): Promise<string> {
 		const scopeKey = this.getScopeKey(scopeUri);
-		const cachedUsage = this.currencyUsageCaches.get(scopeKey) ?? new Map<string, number>();
-		// If cache exists and is not expired (valid within 10 minutes), use the cache
+		const cachedUsage = this.currencyUsageCaches.get(scopeKey);
 		const now = Date.now();
-		if (cachedUsage.size > 0 && now - (this.lastCurrencyUsageUpdates.get(scopeKey) ?? 0) < 10 * 60 * 1000) {
-			// Find the most used currency
-			let mostUsedCurrency = 'USD'; // Default to USD
-			let maxUsage = 0;
-
-			for (const [currency, usage] of cachedUsage.entries()) {
-				if (usage > maxUsage) {
-					maxUsage = usage;
-					mostUsedCurrency = currency;
-				}
-			}
-
-			return mostUsedCurrency;
+		if (cachedUsage && cachedUsage.size > 0 && now - (this.lastCurrencyUsageUpdates.get(scopeKey) ?? 0) < 10 * 60 * 1000) {
+			return this.pickMostUsedCurrency(cachedUsage);
 		}
 
-		// Count currency usage from all sources
 		const currencyUsage = new Map<string, number>();
 
 		try {
-			// 1. Count currencies from price declarations
-			const allPriceDeclarations = await this.symbolIndex.getPricesDeclarations({}, scopeUri);
-			for (const declaration of allPriceDeclarations) {
-				try {
-					const priceDeclaration = await this._parsePriceDeclaration(declaration);
-					if (priceDeclaration.price && priceDeclaration.price.currency) {
-						const currency = priceDeclaration.price.currency;
-						currencyUsage.set(currency, (currencyUsage.get(currency) || 0) + 1);
-					}
-
-					// Also count the commodity itself as a currency
-					if (priceDeclaration.name) {
-						const commodity = priceDeclaration.name;
-						currencyUsage.set(commodity, (currencyUsage.get(commodity) || 0) + 1);
-					}
-				} catch (error) {
-					logger.error(`Error parsing price declaration: ${error}`);
+			// Fast path: reuse O(1) incremental commodity usage counts from SymbolIndex
+			// instead of scanning every workspace document with findAllTransactions.
+			if (typeof this.symbolIndex.getCommodityUsageCounts === 'function') {
+				const indexedCounts = await this.symbolIndex.getCommodityUsageCounts(scopeUri);
+				for (const [currency, count] of indexedCounts.entries()) {
+					currencyUsage.set(currency, count * 2);
 				}
-			}
-
-			// 2. Count currencies from commodity definitions
-			const commodityDefinitions = await this.symbolIndex.getCommodities(scopeUri);
-			for (const commodity of commodityDefinitions) {
-				if (commodity) {
-					currencyUsage.set(commodity, (currencyUsage.get(commodity) || 0) + 3); // Give higher weight to defined commodities
+				const priceIndex = await this._getOrBuildPriceIndex(scopeUri);
+				for (const [commodity, entries] of priceIndex.byCommodity.entries()) {
+					currencyUsage.set(commodity, (currencyUsage.get(commodity) ?? 0) + entries.length);
 				}
-			}
+			} else {
+				// Legacy fallback for simplified mocks without getCommodityUsageCounts
+				const priceIndex = await this._getOrBuildPriceIndex(scopeUri);
+				for (const [commodity, entries] of priceIndex.byCommodity.entries()) {
+					currencyUsage.set(commodity, (currencyUsage.get(commodity) ?? 0) + entries.length);
+					for (const entry of entries) {
+						currencyUsage.set(entry.currency, (currencyUsage.get(entry.currency) ?? 0) + 1);
+					}
+				}
 
-			// 3. Count currencies from transaction postings
-			// Get all documents
-			const scopeWorkspace = scopeUri ? this.symbolIndex.getWorkspaceForUri(scopeUri) : undefined;
-			const documents = this.documents.all().filter(document => {
-				if (!scopeUri) return true;
-				return scopeWorkspace
-					? this.symbolIndex.getWorkspaceForUri(document.uri) === scopeWorkspace
-					: document.uri === scopeUri;
-			});
-
-			for (const document of documents) {
-				try {
-					await this.trees.withParseTree(document, async tree => {
-						const transactions = await findAllTransactions(tree, document);
-						for (const transaction of transactions) {
-							for (const posting of transaction.postings) {
-								// Count currency in amount
-								if (posting.amount?.currency) {
-									const currency = posting.amount.currency;
-									currencyUsage.set(currency, (currencyUsage.get(currency) || 0) + 2); // Give higher weight to currencies used in transactions
-								}
-
-								// Count currency in cost
-								if (posting.cost?.currency) {
-									const currency = posting.cost.currency;
-									currencyUsage.set(currency, (currencyUsage.get(currency) || 0) + 2);
-								}
-
-								// Count currency in price annotation
-								if (posting.price?.currency) {
-									const currency = posting.price.currency;
-									currencyUsage.set(currency, (currencyUsage.get(currency) || 0) + 1);
-								}
-							}
+				if (typeof this.symbolIndex.getCommodities === 'function') {
+					const commodityDefinitions = await this.symbolIndex.getCommodities(scopeUri);
+					for (const commodity of commodityDefinitions) {
+						if (commodity) {
+							currencyUsage.set(commodity, (currencyUsage.get(commodity) ?? 0) + 3);
 						}
+					}
+				}
+
+				if (typeof this.documents?.all === 'function') {
+					const scopeWorkspace = scopeUri ? this.symbolIndex.getWorkspaceForUri?.(scopeUri) : undefined;
+					const documents = this.documents.all().filter(document => {
+						if (!scopeUri) return true;
+						return scopeWorkspace
+							? this.symbolIndex.getWorkspaceForUri?.(document.uri) === scopeWorkspace
+							: document.uri === scopeUri;
 					});
-				} catch (error) {
-					logger.error(`Error analyzing transactions in document: ${error}`);
+
+					for (const document of documents) {
+						try {
+							await this.trees.withParseTree(document, async tree => {
+								const transactions = await findAllTransactions(tree, document);
+								for (const transaction of transactions) {
+									for (const posting of transaction.postings) {
+										if (posting.amount?.currency) {
+											const currency = posting.amount.currency;
+											currencyUsage.set(currency, (currencyUsage.get(currency) || 0) + 2);
+										}
+										if (posting.cost?.currency) {
+											const currency = posting.cost.currency;
+											currencyUsage.set(currency, (currencyUsage.get(currency) || 0) + 2);
+										}
+										if (posting.price?.currency) {
+											const currency = posting.price.currency;
+											currencyUsage.set(currency, (currencyUsage.get(currency) || 0) + 1);
+										}
+									}
+								}
+							});
+						} catch (error) {
+							logger.error(`Error analyzing transactions in document: ${error}`);
+						}
+					}
 				}
 			}
 		} catch (error) {
 			logger.error(`Error counting currency usage: ${error}`);
 		}
 
-		// Update cache
 		this.currencyUsageCaches.set(scopeKey, currencyUsage);
 		this.lastCurrencyUsageUpdates.set(scopeKey, now);
 
-		// Find the most used currency
-		let mostUsedCurrency = 'USD'; // Default to USD
+		return this.pickMostUsedCurrency(currencyUsage);
+	}
+
+	private pickMostUsedCurrency(currencyUsage: Map<string, number>): string {
+		let mostUsedCurrency = 'USD';
 		let maxUsage = 0;
 
 		for (const [currency, usage] of currencyUsage.entries()) {
@@ -399,10 +432,21 @@ export class PriceMap {
 		return mostUsedCurrency;
 	}
 
+	private toPriceDeclaration(entry: IndexedPriceEntry): PriceDeclaration {
+		return {
+			name: entry.name,
+			date: entry.rawDate,
+			price: {
+				amount: entry.amount,
+				currency: entry.currency,
+			},
+		};
+	}
+
 	/**
 	 * Get price information for a specific commodity on a specific date
 	 * @param commodity The commodity code
-	 * @param date The date, if not specified returns the latest price
+	 * @param date The date, if not specified uses the latest price
 	 * @returns The price declaration object
 	 */
 	async getPriceByCommodity(
@@ -414,53 +458,18 @@ export class PriceMap {
 			return undefined;
 		}
 
-		const pricesDeclarations = await this.symbolIndex.getPricesDeclarations({ name: commodity }, scopeUri);
-
-		// Parse each declaration and filter out any that fail to parse
-		const prices: PriceDeclaration[] = [];
-		for (const declaration of pricesDeclarations) {
-			try {
-				const priceDeclaration = await this._parsePriceDeclaration(declaration);
-				prices.push(priceDeclaration);
-			} catch (error) {
-				logger.warn(`Skipping invalid price declaration: ${error}`);
-			}
-		}
-
-		if (prices.length === 0) {
+		const priceIndex = await this._getOrBuildPriceIndex(scopeUri);
+		const entries = priceIndex.byCommodity.get(commodity);
+		if (!entries || entries.length === 0) {
 			return undefined;
 		}
 
-		// Sort prices by date (newest first)
-		const sortedPrices = prices.sort((a: PriceDeclaration, b: PriceDeclaration) =>
-			new Date(b.date).getTime() - new Date(a.date).getTime()
-		);
-
-		if (date) {
-			// First check for exact date match
-			const exactMatch = prices.find((p) => p.date === date);
-			if (exactMatch) {
-				return exactMatch;
-			}
-
-			// If no exact match, find the most recent price before the specified date
-			const targetDate = new Date(date).getTime();
-			// Find the most recent price before or on the specified date
-			for (const price of sortedPrices) {
-				const priceDate = new Date(price.date).getTime();
-				if (priceDate <= targetDate) {
-					return price;
-				}
-			}
-
-			// If no price before the specified date, return undefined
-			// This behavior differs from original - now we don't default to the latest price
-			// if there's no price before the specified date
-			return undefined;
+		if (!date) {
+			return this.toPriceDeclaration(entries[0]!);
 		}
 
-		// If no date specified, return the most recent price
-		return sortedPrices[0];
+		const match = findFirstAtOrBeforeDate(entries, normalizeDate(date));
+		return match ? this.toPriceDeclaration(match) : undefined;
 	}
 
 	/**
@@ -473,21 +482,13 @@ export class PriceMap {
 			return [];
 		}
 
-		const pricesDeclarations = await this.symbolIndex.getPricesDeclarations({ name: commodity }, scopeUri);
-
-		// Parse each declaration and filter out any that fail to parse
-		const prices: PriceDeclaration[] = [];
-		for (const declaration of pricesDeclarations) {
-			try {
-				const priceDeclaration = await this._parsePriceDeclaration(declaration);
-				prices.push(priceDeclaration);
-			} catch (error) {
-				logger.warn(`Skipping invalid price declaration: ${error}`);
-			}
+		const priceIndex = await this._getOrBuildPriceIndex(scopeUri);
+		const entries = priceIndex.byCommodity.get(commodity);
+		if (!entries || entries.length === 0) {
+			return [];
 		}
 
-		// Sort by date (from newest to oldest)
-		return prices.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+		return entries.map(entry => this.toPriceDeclaration(entry));
 	}
 
 	/**
@@ -507,7 +508,6 @@ export class PriceMap {
 			return undefined;
 		}
 
-		// If the commodity itself is the target currency, return 1:1 ratio
 		if (commodity === targetCurrency) {
 			return {
 				path: [commodity],
@@ -515,23 +515,32 @@ export class PriceMap {
 			};
 		}
 
-		// Try direct conversion
-		const directPrice = await this.getPriceByCommodity(commodity, date, scopeUri);
-		if (directPrice && directPrice.price && directPrice.price.currency === targetCurrency) {
-			const amount = parseExpression(directPrice.price.amount);
-			return {
-				path: [commodity, targetCurrency],
-				conversionRate: amount,
-			};
+		const priceIndex = await this._getOrBuildPriceIndex(scopeUri);
+
+		// Fast direct path from commodity's own price entries (O(1) / O(log K))
+		const entries = priceIndex.byCommodity.get(commodity);
+		if (entries && entries.length > 0) {
+			const directEntry = date ? findFirstAtOrBeforeDate(entries, normalizeDate(date)) : entries[0];
+			if (directEntry && directEntry.currency === targetCurrency) {
+				return {
+					path: [commodity, targetCurrency],
+					conversionRate: directEntry.rate,
+				};
+			}
 		}
 
-		// Need multi-level conversion, use optimized algorithm to find the best conversion path
-		const conversionPath = await this._findOptimalConversionPath(commodity, targetCurrency, date, scopeUri);
+		// Need multi-level or inverse conversion
+		const conversionPath = await this._findOptimalConversionPath(
+			commodity,
+			targetCurrency,
+			date,
+			scopeUri,
+			priceIndex,
+		);
 		if (!conversionPath) {
 			return undefined;
 		}
 
-		// Calculate final amount
 		return {
 			path: conversionPath.path,
 			conversionRate: conversionPath.rate,
@@ -539,262 +548,225 @@ export class PriceMap {
 	}
 
 	/**
-	 * Build the currency conversion graph
-	 * @returns Currency conversion graph (adjacency list representation)
+	 * Build or return the cached indexed price graph for a scope.
 	 */
-	private async _buildConversionGraph(scopeUri?: string): Promise<Map<string, ConversionEdge[]>> {
-		logger.debug('Building currency conversion graph');
+	private async _getOrBuildPriceIndex(scopeUri?: string): Promise<ScopePriceIndex> {
 		const scopeKey = this.getScopeKey(scopeUri);
-		const cachedGraph = this.conversionGraphs.get(scopeKey);
-
-		// Check if the cached graph is still valid
 		const now = Date.now();
-		if (
-			cachedGraph && cachedGraph.size > 0
-			&& now - (this.lastConversionGraphUpdates.get(scopeKey) ?? 0) < this.GRAPH_CACHE_TTL
-		) {
-			logger.debug('Using cached conversion graph');
-			return cachedGraph;
+		const cached = this.priceIndexes.get(scopeKey);
+		if (cached && now - (this.priceIndexUpdatedAt.get(scopeKey) ?? 0) < this.GRAPH_CACHE_TTL) {
+			return cached;
 		}
 
-		// Create currency conversion graph (adjacency list)
-		const graph = new Map<string, ConversionEdge[]>();
+		const inflight = this.priceIndexBuilds.get(scopeKey);
+		if (inflight) {
+			return inflight;
+		}
 
-		// Get all price declarations
+		const startEpoch = this.cacheEpoch;
+		const buildPromise = this._buildPriceIndex(scopeUri);
+		this.priceIndexBuilds.set(scopeKey, buildPromise);
+		try {
+			const built = await buildPromise;
+			if (this.cacheEpoch === startEpoch && this.priceIndexBuilds.get(scopeKey) === buildPromise) {
+				this.priceIndexes.set(scopeKey, built);
+				this.priceIndexUpdatedAt.set(scopeKey, Date.now());
+			}
+			return built;
+		} finally {
+			if (this.priceIndexBuilds.get(scopeKey) === buildPromise) {
+				this.priceIndexBuilds.delete(scopeKey);
+			}
+		}
+	}
+
+	private async _buildPriceIndex(scopeUri?: string): Promise<ScopePriceIndex> {
+		logger.debug('Building indexed currency conversion graph');
+		const byCommodity = new Map<string, IndexedPriceEntry[]>();
+		const directEdges = new Map<string, Map<string, IndexedConversionEdge[]>>();
+		const adjacency = new Map<string, Set<string>>();
+
 		const allPriceDeclarations = await this.symbolIndex.getPricesDeclarations({}, scopeUri);
 
-		// Process each price declaration to build the conversion graph
-		for (const declaration of allPriceDeclarations) {
+		const addDirectEdge = (from: string, to: string, edge: IndexedConversionEdge) => {
+			let toMap = directEdges.get(from);
+			if (!toMap) {
+				toMap = new Map();
+				directEdges.set(from, toMap);
+			}
+			let list = toMap.get(to);
+			if (!list) {
+				list = [];
+				toMap.set(to, list);
+				let adj = adjacency.get(from);
+				if (!adj) {
+					adj = new Set();
+					adjacency.set(from, adj);
+				}
+				adj.add(to);
+			}
+			list.push(edge);
+		};
+
+		for (let i = 0; i < allPriceDeclarations.length; i++) {
+			const declaration = allPriceDeclarations[i]!;
 			try {
-				const priceDeclaration = await this._parsePriceDeclaration(declaration);
-
-				if (!priceDeclaration.name || !priceDeclaration.price || !priceDeclaration.price.currency) {
+				const parsed = await this._parsePriceDeclarationFast(declaration);
+				if (!parsed || !parsed.name || !parsed.currency) {
 					continue;
 				}
 
-				const fromCurrency = priceDeclaration.name;
-				const toCurrency = priceDeclaration.price.currency;
-				const rate = parseExpression(priceDeclaration.price.amount);
-				const date = priceDeclaration.date || '';
+				let commodityList = byCommodity.get(parsed.name);
+				if (!commodityList) {
+					commodityList = [];
+					byCommodity.set(parsed.name, commodityList);
+				}
+				commodityList.push(parsed);
 
-				if (rate.lte(0)) {
+				if (parsed.rate.lte(0)) {
 					continue;
 				}
 
-				// Add forward edge
-				if (!graph.has(fromCurrency)) {
-					graph.set(fromCurrency, []);
-				}
-				graph.get(fromCurrency)?.push({
-					from: fromCurrency,
-					to: toCurrency,
-					rate: rate,
-					date: date,
+				// Forward edge (rate already parsed)
+				addDirectEdge(parsed.name, parsed.currency, {
+					date: parsed.date,
+					rate: parsed.rate,
 				});
-
-				// Add reverse edge (using reciprocal as the rate)
-				if (!graph.has(toCurrency)) {
-					graph.set(toCurrency, []);
-				}
-				graph.get(toCurrency)?.push({
-					from: toCurrency,
-					to: fromCurrency,
-					rate: new Big(1).div(rate),
-					date: date,
+				// Reverse edge (defer Big(1).div(rate) until actually queried!)
+				addDirectEdge(parsed.currency, parsed.name, {
+					date: parsed.date,
+					rate: null,
+					inverseOf: parsed.rate,
 				});
 			} catch (error) {
-				logger.error(`Error processing price declaration: ${error}`);
+				logger.warn(`Skipping invalid price declaration: ${error}`);
 			}
 		}
 
-		for (const edges of graph.values()) {
-			edges.sort((a, b) => {
-				const byTo = a.to.localeCompare(b.to);
-				if (byTo !== 0) {
-					return byTo;
+		// Sort each commodity's history and each (from -> to) edge list by normalized date DESCENDING
+		const compareDesc = (a: { date: string }, b: { date: string }) =>
+			a.date < b.date ? 1 : a.date > b.date ? -1 : 0;
+
+		for (const list of byCommodity.values()) {
+			if (list.length > 1) {
+				list.sort(compareDesc);
+			}
+		}
+		for (const toMap of directEdges.values()) {
+			for (const list of toMap.values()) {
+				if (list.length > 1) {
+					list.sort(compareDesc);
 				}
-				const aTime = a.date ? new Date(a.date).getTime() : Number.NEGATIVE_INFINITY;
-				const bTime = b.date ? new Date(b.date).getTime() : Number.NEGATIVE_INFINITY;
-				return bTime - aTime;
-			});
-		}
-
-		// Update the cache
-		this.conversionGraphs.set(scopeKey, graph);
-		this.lastConversionGraphUpdates.set(scopeKey, now);
-
-		logger.debug(`Conversion graph built with ${graph.size} currencies`);
-		return graph;
-	}
-
-	/**
-	 * Build a map of currency to its connected currencies
-	 * @param graph The conversion graph
-	 * @returns A map from currency to set of connected currencies
-	 */
-	private buildEdgesMap(graph: Map<string, ConversionEdge[]>): Map<string, Set<string>> {
-		const edgesMap = new Map<string, Set<string>>();
-
-		for (const [from, edges] of graph.entries()) {
-			if (!edgesMap.has(from)) {
-				edgesMap.set(from, new Set<string>());
-			}
-
-			for (const edge of edges) {
-				edgesMap.get(from)?.add(edge.to);
 			}
 		}
 
-		return edgesMap;
+		const allCurrencies = Array.from(directEdges.keys());
+		logger.debug(`Indexed price graph built with ${allCurrencies.length} currencies (${allPriceDeclarations.length} prices)`);
+
+		return {
+			byCommodity,
+			directEdges,
+			allCurrencies,
+			adjacency,
+		};
 	}
 
 	/**
-	 * Get the conversion rate between two currencies on a specific date
-	 * @param baseQuote Currency pair [from, to]
-	 * @param graph Conversion graph
-	 * @param date Optional date
-	 * @returns Conversion rate or null if not found
+	 * Get the direct conversion rate between two currencies on or before a specific date in O(1)/O(log K).
 	 */
-	private getDirectRate(baseQuote: BaseQuote, graph: Map<string, ConversionEdge[]>, date?: string): Big | null {
+	private getDirectRate(
+		baseQuote: BaseQuote,
+		priceIndex: ScopePriceIndex,
+		normalizedDate?: string,
+	): Big | null {
 		const [from, to] = baseQuote;
-
-		// Identity conversion
 		if (from === to) {
 			return new Big(1);
 		}
 
-		const edges = graph.get(from);
-		if (!edges) {
+		const edges = priceIndex.directEdges.get(from)?.get(to);
+		if (!edges || edges.length === 0) {
 			return null;
 		}
 
-		const candidates = edges.filter(edge => edge.to === to);
-		if (candidates.length === 0) {
-			return null;
+		if (!normalizedDate) {
+			return resolveEdgeRate(edges[0]!);
 		}
 
-		const edgeTime = (edge: ConversionEdge): number => {
-			if (!edge.date) return Number.NEGATIVE_INFINITY;
-			const time = new Date(edge.date).getTime();
-			return Number.isNaN(time) ? Number.NEGATIVE_INFINITY : time;
-		};
-
-		if (!date) {
-			const latest = candidates.reduce((best, edge) => {
-				if (!best) return edge;
-				return edgeTime(edge) > edgeTime(best) ? edge : best;
-			}, null as ConversionEdge | null);
-			return latest?.rate ?? null;
-		}
-
-		const targetTime = new Date(date).getTime();
-		let best: ConversionEdge | null = null;
-		for (const edge of candidates) {
-			const time = edgeTime(edge);
-			if (time <= targetTime && (!best || time > edgeTime(best))) {
-				best = edge;
-			}
-		}
-
-		return best?.rate ?? null;
+		const match = findFirstAtOrBeforeDate(edges, normalizedDate);
+		return match ? resolveEdgeRate(match) : null;
 	}
 
 	/**
 	 * Find the optimal conversion path between two currencies using Bellman-Ford algorithm
-	 * Based on the get_nested_price method from Fava
-	 * @param fromCommodity Source commodity
-	 * @param toCurrency Target currency
-	 * @param date Optional date for historical conversions
-	 * @returns Optimal conversion path and rate
 	 */
 	private async _findOptimalConversionPath(
 		fromCommodity: string,
 		toCurrency: string,
 		date?: string,
 		scopeUri?: string,
+		knownIndex?: ScopePriceIndex,
 	): Promise<PriceConversionPath | undefined> {
 		const scopeKey = this.getScopeKey(scopeUri);
+		const normalizedDate = date ? normalizeDate(date) : undefined;
 		let conversionPathCache = this.conversionPathCaches.get(scopeKey);
 		if (!conversionPathCache) {
 			conversionPathCache = new Map();
 			this.conversionPathCaches.set(scopeKey, conversionPathCache);
 		}
-		// Check if result already exists in cache
-		const fromCacheKey = `${fromCommodity}:${date || 'latest'}`;
 
-		if (conversionPathCache.has(fromCacheKey)) {
-			const toPathMap = conversionPathCache.get(fromCacheKey);
-			if (toPathMap && toPathMap.has(toCurrency)) {
-				logger.debug(`Using cached conversion path from ${fromCommodity} to ${toCurrency}`);
-				return toPathMap.get(toCurrency);
-			}
+		const fromCacheKey = `${fromCommodity}:${normalizedDate || 'latest'}`;
+		const cachedToMap = conversionPathCache.get(fromCacheKey);
+		if (cachedToMap && cachedToMap.has(toCurrency)) {
+			logger.debug(`Using cached conversion path from ${fromCommodity} to ${toCurrency}`);
+			return cachedToMap.get(toCurrency);
 		}
 
 		logger.debug(`Finding optimal conversion path from ${fromCommodity} to ${toCurrency}`);
 
-		// Get conversion graph
-		const graph = await this._buildConversionGraph(scopeUri);
+		const priceIndex = knownIndex ?? await this._getOrBuildPriceIndex(scopeUri);
 
-		// Try direct conversion first (fast path)
-		const directRate = this.getDirectRate([fromCommodity, toCurrency], graph, date);
+		// Try direct edge (including reverse edge) first in O(log K)
+		const directRate = this.getDirectRate([fromCommodity, toCurrency], priceIndex, normalizedDate);
 		if (directRate) {
 			const result: PriceConversionPath = {
 				path: [fromCommodity, toCurrency],
 				rate: directRate,
 			};
 
-			// Update cache
 			if (!conversionPathCache.has(fromCacheKey)) {
 				conversionPathCache.set(fromCacheKey, new Map());
 			}
 			conversionPathCache.get(fromCacheKey)?.set(toCurrency, result);
-
 			return result;
 		}
 
-		// If no direct conversion, use Bellman-Ford to find the optimal path
-		const allCurrencies = Array.from(graph.keys());
-
-		// If source or target currency not in graph, conversion is impossible
-		if (!allCurrencies.includes(fromCommodity) || !allCurrencies.includes(toCurrency)) {
+		if (!priceIndex.directEdges.has(fromCommodity) || !priceIndex.directEdges.has(toCurrency)) {
 			return undefined;
 		}
 
-		// Build map of edges
-		const edgesMap = this.buildEdgesMap(graph);
-
-		// Initialize Bellman-Ford
 		const bf = new BellmanFord(
-			allCurrencies.filter((currency) =>
+			priceIndex.allCurrencies.filter((currency) =>
 				this.isCurrencyAllowed(currency, scopeUri) || currency === fromCommodity || currency === toCurrency
 			),
-			edgesMap,
-			(baseQuote) => this.getDirectRate(baseQuote, graph, date),
+			priceIndex.adjacency,
+			(baseQuote) => this.getDirectRate(baseQuote, priceIndex, normalizedDate),
 			fromCommodity,
 		);
 
-		// Run Bellman-Ford search
 		const table = bf.search();
-
-		// Check if target currency is reachable
 		const targetEntry = table.get(toCurrency);
 		if (!targetEntry || targetEntry[0].eq(0)) {
 			return undefined;
 		}
 
-		// Get the path
 		const pathArray = bf.getPath(toCurrency);
-
-		// Calculate the final rate
 		const rate = targetEntry[0];
-
-		// Create result
 		const result: PriceConversionPath = {
 			path: pathArray,
 			rate,
 		};
 
-		// Update cache
 		if (!conversionPathCache.has(fromCacheKey)) {
 			conversionPathCache.set(fromCacheKey, new Map());
 		}
@@ -816,127 +788,126 @@ export class PriceMap {
 		prices: number[];
 		currency: string;
 	}> {
-		// Get commodity price history
-		const priceHistory = await this.getPriceHistoryByCommodity(commodity, scopeUri);
+		const priceIndex = await this._getOrBuildPriceIndex(scopeUri);
+		const entries = priceIndex.byCommodity.get(commodity);
 
-		// If no price history records, return empty data
-		if (priceHistory.length === 0) {
+		if (!entries || entries.length === 0) {
 			return { dates: [], prices: [], currency: targetCurrency || '' };
 		}
 
-		// Get current date and start date
-		const today = new Date();
 		const startDate = new Date();
-		startDate.setDate(today.getDate() - days);
+		startDate.setDate(startDate.getDate() - days);
+		const startDateStr = formatDateYmd(startDate);
 
-		// If no target currency provided, use main currency
 		let effectiveTargetCurrency = targetCurrency;
 		if (!effectiveTargetCurrency) {
 			effectiveTargetCurrency = await this.getMainCurrency(scopeUri);
 		}
 
-		// If no currency conversion needed or first price record's currency is the target currency
+		// Collect recent entries within [startDateStr, ...] (entries are sorted descending, so we can break early!)
+		const recentDesc: IndexedPriceEntry[] = [];
+		for (let i = 0; i < entries.length; i++) {
+			const entry = entries[i]!;
+			if (!entry.date) continue;
+			if (entry.date < startDateStr) break;
+			recentDesc.push(entry);
+		}
+
+		const latestEntry = entries[0]!;
 		if (
-			priceHistory[0] && priceHistory[0].price && priceHistory[0].price.currency
-			&& (!effectiveTargetCurrency || priceHistory[0].price.currency === effectiveTargetCurrency)
+			latestEntry.currency
+			&& (!effectiveTargetCurrency || latestEntry.currency === effectiveTargetCurrency)
 		) {
-			// Filter and process price data within the time range
-			const filteredPrices = priceHistory
-				.filter(p => p.date && new Date(p.date) >= startDate)
-				.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-			const baseCurrency = priceHistory[0].price && priceHistory[0].price.currency
-				? priceHistory[0].price.currency
-				: '';
-
+			const dates: string[] = [];
+			const prices: number[] = [];
+			// Reverse to chronological ascending order
+			for (let i = recentDesc.length - 1; i >= 0; i--) {
+				const entry = recentDesc[i]!;
+				dates.push(entry.rawDate);
+				prices.push(entry.rate.toNumber());
+			}
 			return {
-				dates: filteredPrices.map(p => p.date || ''),
-				prices: filteredPrices.map(p => parseExpression(p.price.amount).toNumber()),
-				currency: baseCurrency,
+				dates,
+				prices,
+				currency: latestEntry.currency,
 			};
 		}
 
-		// At this point we know targetCurrency exists, use non-null assertion
 		const nonNullTargetCurrency = effectiveTargetCurrency || '';
+		const dates: string[] = [];
+		const prices: number[] = [];
 
-		// Need currency conversion
-		const result: { dates: string[]; prices: number[]; currency: string } = {
-			dates: [],
-			prices: [],
-			currency: nonNullTargetCurrency,
-		};
-
-		// Convert for each date
-		for (const priceData of priceHistory) {
-			if (!priceData.date) continue;
-
-			const priceDate = new Date(priceData.date);
-			if (priceDate < startDate) continue;
-
-			// Ensure target currency exists
+		// Iterate ascending so output is already sorted chronologically
+		for (let i = recentDesc.length - 1; i >= 0; i--) {
+			const priceData = recentDesc[i]!;
 			const convertedPrice = await this.getConvertedPrice(
 				commodity,
 				nonNullTargetCurrency,
-				priceData.date,
+				priceData.rawDate,
 				scopeUri,
 			);
-
 			if (convertedPrice) {
-				result.dates.push(priceData.date);
-				result.prices.push(convertedPrice.conversionRate.toNumber());
+				dates.push(priceData.rawDate);
+				prices.push(convertedPrice.conversionRate.toNumber());
 			}
 		}
 
-		// Sort by date
-		const sortedIndices = result.dates
-			.map((_, i) => i)
-			.sort((a, b) => {
-				const dateA = result.dates[a] || '';
-				const dateB = result.dates[b] || '';
-				return new Date(dateA).getTime() - new Date(dateB).getTime();
-			});
-
-		result.dates = sortedIndices.map(i => result.dates[i] || '');
-		result.prices = sortedIndices.map(i => result.prices[i] || 0);
-
-		return result;
+		return {
+			dates,
+			prices,
+			currency: nonNullTargetCurrency,
+		};
 	}
 
 	/**
-	 * Parse a price declaration node
-	 * @param node Symbol information node
-	 * @returns Price declaration object
-	 * @throws Error when parsing fails
+	 * Fast path: use AST-extracted priceAmount & priceCurrency directly from SymbolInfo
+	 * (zero document retrieval, zero regex). Falls back to line parsing for legacy symbols.
 	 */
-	private async _parsePriceDeclaration(node: SymbolInfo): Promise<PriceDeclaration> {
-		// Retrieve the document for this symbol
+	private async _parsePriceDeclarationFast(node: SymbolInfo): Promise<IndexedPriceEntry | null> {
+		if (node.date && node.name && node.priceAmount && node.priceCurrency) {
+			const { amount, rate } = parsePriceAmountFast(node.priceAmount);
+			return {
+				date: normalizeDate(node.date),
+				rawDate: node.date,
+				name: node.name,
+				amount,
+				rate,
+				currency: node.priceCurrency,
+			};
+		}
+
+		const legacy = await this._parsePriceDeclarationFromDocument(node);
+		const { amount, rate } = parsePriceAmountFast(legacy.price.amount);
+		return {
+			date: normalizeDate(legacy.date),
+			rawDate: legacy.date,
+			name: legacy.name,
+			amount,
+			rate,
+			currency: legacy.price.currency,
+		};
+	}
+
+	/**
+	 * Legacy fallback: retrieve document line and regex-parse when SymbolInfo does not
+	 * carry AST-extracted priceAmount/priceCurrency fields.
+	 */
+	private async _parsePriceDeclarationFromDocument(node: SymbolInfo): Promise<PriceDeclaration> {
 		const document = await this.documents.retrieve(node._uri);
 
-		// Get the line of text containing the price declaration
 		const lineRange = {
 			start: { line: node.range[0], character: 0 },
 			end: { line: node.range[0], character: Number.MAX_SAFE_INTEGER },
 		};
 		const lineContent = document.getText(lineRange);
-
-		// Parse the price directive using regex
-		// According to Beancount syntax:
-		// YYYY-MM-DD price COMMODITY AMOUNT CURRENCY
-		// Example: 2014-07-09 price HOOL 579.18 USD
 		const priceLine = lineContent.trim();
 
-		// Extract date (YYYY-MM-DD)
 		const dateMatch = priceLine.match(/^(\d{4}[-/]\d{2}[-/]\d{2})/);
 		if (!dateMatch || dateMatch.length < 2 || !dateMatch[1]) {
 			throw new Error(`Failed to parse date from price line: ${priceLine}`);
 		}
-		// Force the type system to recognize this as a string
 		const date = String(dateMatch[1]);
 
-		// Extract commodity name, amount, and currency using regex
-		// Improved regex to handle Beancount's commodity format:
-		// - Commodity names can include A-Z, 0-9, ., -, and _
-		// - Amount can include expressions with arithmetic operations
 		const priceRegex = /price\s+([A-Z][A-Z0-9._-]*)\s+([-+0-9.,()*/\s]+)\s+([A-Z][A-Z0-9._-]*)/;
 		const priceMatch = priceLine.match(priceRegex);
 
@@ -944,7 +915,6 @@ export class PriceMap {
 			throw new Error(`Failed to parse price components from line: ${priceLine}`);
 		}
 
-		// Extract components and ensure they're strings
 		const commodity: string = priceMatch[1] || '';
 		const amountExpression: string = priceMatch[2] || '';
 		const currency: string = priceMatch[3] || '';
@@ -953,32 +923,42 @@ export class PriceMap {
 			throw new Error(`Missing required price components in line: ${priceLine}`);
 		}
 
-		// Evaluate the amount expression
 		const amountValue = parseExpression(amountExpression);
 		const amount: string = amountValue.toString();
 
-		// Validate we've extracted the expected commodity
 		if (commodity !== node.name) {
 			logger.warn(`Extracted commodity ${commodity} doesn't match expected ${node.name}, using node.name`);
-
 			return {
 				name: node.name,
-				date: date,
-				price: {
-					amount: amount,
-					currency: currency,
-				},
+				date,
+				price: { amount, currency },
 			};
 		}
 
 		return {
 			name: commodity,
-			date: date,
-			price: {
-				amount: amount,
-				currency: currency,
-			},
+			date,
+			price: { amount, currency },
 		};
+	}
+
+	/**
+	 * Invalidate caches only for the affected scopes (or all scopes when scopeKeys is null).
+	 */
+	invalidateScopes(scopeKeys: ReadonlySet<string> | null): void {
+		if (scopeKeys === null) {
+			this.invalidateAllCaches();
+			return;
+		}
+		this.cacheEpoch++;
+		for (const scopeKey of scopeKeys) {
+			this.currencyUsageCaches.delete(scopeKey);
+			this.lastCurrencyUsageUpdates.delete(scopeKey);
+			this.priceIndexes.delete(scopeKey);
+			this.priceIndexUpdatedAt.delete(scopeKey);
+			this.priceIndexBuilds.delete(scopeKey);
+			this.conversionPathCaches.delete(scopeKey);
+		}
 	}
 
 	/**

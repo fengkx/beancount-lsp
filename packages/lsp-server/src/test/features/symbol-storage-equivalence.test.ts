@@ -150,4 +150,32 @@ describe('incremental symbol storage replacement', () => {
 		incrementalTree.delete();
 		fullTree.delete();
 	});
+
+	it('extracts AST priceAmount and priceCurrency directly for price directives', async () => {
+		const text = [
+			'2024-01-01 price HOOL 579.18 USD',
+			'2024-01-02 price HOOL (100 + 20) USD',
+			'2024-01-03 price BTC 65,432.10 USDT ; comment',
+			'2024-01-04 price CNY 1/7.2 USD',
+		].join('\n');
+		const document = TextDocument.create('file:///prices.bean', 'beancount', 1, text);
+		const tree = parser.parse(text);
+		try {
+			const symbols = await getSymbolsFromTree(document, tree);
+			const prices = symbols.filter(symbol => symbol[SymbolKey.TYPE] === SymbolType.PRICE);
+			expect(prices.map(p => ({
+				date: p.date,
+				name: p.name,
+				priceAmount: p.priceAmount,
+				priceCurrency: p.priceCurrency,
+			}))).toEqual([
+				{ date: '2024-01-01', name: 'HOOL', priceAmount: '579.18', priceCurrency: 'USD' },
+				{ date: '2024-01-02', name: 'HOOL', priceAmount: '(100 + 20)', priceCurrency: 'USD' },
+				{ date: '2024-01-03', name: 'BTC', priceAmount: '65,432.10', priceCurrency: 'USDT' },
+				{ date: '2024-01-04', name: 'CNY', priceAmount: '1/7.2', priceCurrency: 'USD' },
+			]);
+		} finally {
+			tree.delete();
+		}
+	});
 });

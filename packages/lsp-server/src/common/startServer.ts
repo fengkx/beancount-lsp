@@ -218,7 +218,6 @@ export function startServer(
 		);
 		const documentChangeUnsubscribe = documents.onDidChangeContent(event => {
 			symbolIndex.addSyncFile(event.document.uri);
-			priceMap.invalidateAllCaches();
 			if (debouncedUpdateTimer) clearTimeout(debouncedUpdateTimer);
 			debouncedUpdateTimer = setTimeout(() => {
 				try {
@@ -232,6 +231,7 @@ export function startServer(
 		// Clean up resources on exit
 		connection.onExit(() => {
 			beanMgr?.dispose?.();
+			priceMap.dispose();
 			trees.dispose();
 			contextRegistry.dispose();
 			if (debouncedUpdateTimer) {
@@ -243,10 +243,8 @@ export function startServer(
 		});
 
 		onDidChangeWatchedFiles(connection, e => {
-			let shouldInvalidatePriceMap = false;
 			documents.refetchBeanFiles();
 			for (const { type, uri } of e.changes) {
-				shouldInvalidatePriceMap = true;
 				if (type === FileChangeType.Created || type === FileChangeType.Deleted) {
 					documents.refetchBeanFiles();
 				}
@@ -268,9 +266,6 @@ export function startServer(
 						}
 						break;
 				}
-			}
-			if (shouldInvalidatePriceMap) {
-				priceMap.invalidateAllCaches();
 			}
 			symbolIndex.unleashFiles([]);
 		});

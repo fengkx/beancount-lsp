@@ -8,6 +8,7 @@ class BrowserStorageFactory<T> implements IStorageFactory<T> {
 	async create<T>(name: string): Promise<StorageInstance<T>> {
 		const db = new Db<T>({});
 		db.ensureIndexAsync('_uri');
+		db.ensureIndexAsync('_workspace');
 		db.ensureIndexAsync(SymbolKey.TYPE);
 		db.ensureIndexAsync('name');
 

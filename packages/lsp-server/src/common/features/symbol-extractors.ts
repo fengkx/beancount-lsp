@@ -46,6 +46,17 @@ export interface SymbolInfo {
 	 * @link {findDateFromNode}
 	 */
 	date?: string;
+
+	/**
+	 * For SymbolType.PRICE directives: raw amount/expression text extracted directly from AST
+	 * so PriceMap can index prices without re-reading documents or regex-parsing lines.
+	 */
+	priceAmount?: string;
+
+	/**
+	 * For SymbolType.PRICE directives: quote currency extracted directly from AST.
+	 */
+	priceCurrency?: string;
 }
 
 /**
@@ -89,6 +100,8 @@ export async function getSymbolsFromTree(
 			let type: typeof SymbolType[keyof typeof SymbolType];
 			let name: string | undefined;
 			let kind: lsp.SymbolKind;
+			let priceAmount: string | undefined;
+			let priceCurrency: string | undefined;
 			switch (capture.name) {
 				case 'currency':
 					type = SymbolType.COMMODITY;
@@ -121,10 +134,26 @@ export async function getSymbolsFromTree(
 					name = capture.node.text.substring(1);
 					kind = lsp.SymbolKind.Key;
 					break;
-				case 'price':
+				case 'price': {
 					type = SymbolType.PRICE;
 					kind = lsp.SymbolKind.Constant;
+					const amountNode = capture.node.childForFieldName('amount');
+					const currencyNode = amountNode?.lastNamedChild?.type === 'currency'
+						? amountNode.lastNamedChild
+						: null;
+					if (amountNode && currencyNode) {
+						const rawCurrency = currencyNode.text;
+						const fullAmountText = amountNode.text;
+						const rawAmount = fullAmountText.endsWith(rawCurrency)
+							? fullAmountText.slice(0, fullAmountText.length - rawCurrency.length).trim()
+							: '';
+						if (rawAmount && rawCurrency) {
+							priceAmount = rawAmount;
+							priceCurrency = rawCurrency;
+						}
+					}
 					break;
+				}
 				case 'account_definition':
 					type = SymbolType.ACCOUNT_DEFINITION;
 					kind = lsp.SymbolKind.Struct;
@@ -153,13 +182,18 @@ export async function getSymbolsFromTree(
 				default:
 					continue;
 			}
-			symbolInfos.push({
+			const info: SymbolInfo = {
 				[SymbolKey.TYPE]: type,
 				_uri: textDocument.uri,
 				name: name ?? capture.node.text,
 				range: nodeToCompact(capture.node),
 				kind: kind,
-			});
+			};
+			if (priceAmount !== undefined && priceCurrency !== undefined) {
+				info.priceAmount = priceAmount;
+				info.priceCurrency = priceCurrency;
+			}
+			symbolInfos.push(info);
 		}
 		for (const symbolInfo of symbolInfos) {
 			symbolInfo.date = date;

@@ -34,6 +34,7 @@ class DataStore<Schema> {
 	private data = new Map<string, Document<Schema>>();
 	// Change to use the new Index class
 	private indices: Map<string, Index<Schema>> = new Map();
+	private indexEntries: Array<[string, Index<Schema>]> = [];
 
 	private idGenerator = customAlphabet('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ', 10);
 
@@ -56,7 +57,13 @@ class DataStore<Schema> {
 	 */
 	ensureIndexAsync(fieldName: string): void {
 		if (!this.indices.has(fieldName)) {
-			this.indices.set(fieldName, new Index<Schema>(fieldName));
+			const index = new Index<Schema>(fieldName);
+			this.indices.set(fieldName, index);
+			// Backfill existing documents if ensureIndexAsync is called after inserts
+			for (const [id, doc] of this.data.entries()) {
+				index.add(id, doc[fieldName as keyof Schema]);
+			}
+			this.indexEntries = Array.from(this.indices.entries());
 		}
 	}
 
@@ -138,7 +145,9 @@ class DataStore<Schema> {
 	}
 
 	private haveEqualIndexValues(left: Schema, right: Schema): boolean {
-		for (const [field, index] of this.indices) {
+		const entries = this.indexEntries;
+		for (let i = 0; i < entries.length; i++) {
+			const [field, index] = entries[i]!;
 			const leftValue = left[field as keyof Schema];
 			const rightValue = right[field as keyof Schema];
 			const leftIndexable = index.isIndexable(leftValue);
@@ -161,7 +170,9 @@ class DataStore<Schema> {
 		this.data.set(_id, newDoc);
 
 		// Update indices
-		for (const [field, index] of this.indices.entries()) {
+		const entries = this.indexEntries;
+		for (let i = 0; i < entries.length; i++) {
+			const [field, index] = entries[i]!;
 			const value = doc[field as keyof Schema];
 			index.add(_id, value);
 		}
@@ -178,7 +189,9 @@ class DataStore<Schema> {
 		if (doc) {
 			this.data.delete(id);
 			// Update indices
-			for (const [field, index] of this.indices.entries()) {
+			const entries = this.indexEntries;
+			for (let i = 0; i < entries.length; i++) {
+				const [field, index] = entries[i]!;
 				const value = doc[field as keyof Schema];
 				index.remove(id, value as IndexableValue);
 			}
@@ -274,138 +287,108 @@ class DataStore<Schema> {
 
 	public findSync(query: Query<Schema>): Document<Schema>[] {
 		const results: Document<Schema>[] = [];
+		const queryEntries = Object.entries(query);
+		if (queryEntries.length === 0) {
+			return Array.from(this.data.values());
+		}
 
-		// Check if we can use any indexed field for the query
-		const indexedQueryEntries = Object.entries(query)
-			.filter(([key]) => this.indices.has(key));
+		// Collect candidate ID sets from all usable indices (equality + numeric range).
+		const candidateSets: ReadonlySet<string>[] = [];
+		const satisfiedEqualityFields = new Set<string>();
 
-		if (indexedQueryEntries.length > 0) {
-			// Find the most efficient index to use
-			let bestCandidateIds: ReadonlySet<string> | null = null;
+		for (let i = 0; i < queryEntries.length; i++) {
+			const [field, queryValue] = queryEntries[i]!;
+			const index = this.indices.get(field);
+			if (!index) continue;
 
-			for (const [field, queryValue] of indexedQueryEntries) {
-				const index = this.indices.get(field);
-				if (!index) continue;
-
-				// For simple equality queries
-				if (index.isIndexable(queryValue)) {
-					const ids = index.getIds(queryValue as IndexableValue);
-					if (ids && (bestCandidateIds === null || (ids.size < bestCandidateIds.size))) {
-						bestCandidateIds = ids;
+			// Simple equality query on indexed field
+			if (index.isIndexable(queryValue)) {
+				const ids = index.getIds(queryValue as IndexableValue);
+				if (ids) {
+					if (ids.size === 0) {
+						return results;
 					}
-					continue;
+					candidateSets.push(ids);
+					satisfiedEqualityFields.add(field);
 				}
+				continue;
+			}
 
-				// For range queries on numeric fields
-				if (typeof queryValue === 'object' && !Array.isArray(queryValue)) {
-					// Get all keys in the index (these are all possible values for this field)
+			// Range queries on numeric fields
+			if (queryValue !== null && typeof queryValue === 'object' && !Array.isArray(queryValue)) {
+				const opValue = queryValue as ComparisonOperator<number | bigint | string>;
+				const hasGt = opValue.$gt !== undefined;
+				const hasGte = opValue.$gte !== undefined;
+				const hasLt = opValue.$lt !== undefined;
+				const hasLte = opValue.$lte !== undefined;
+				if (hasGt || hasGte || hasLt || hasLte) {
 					const indexKeys = Array.from(index.keys());
-
-					// Only apply range optimization for numeric fields
 					if (indexKeys.length > 0) {
 						const comparableKeys = indexKeys.filter(k =>
-							typeof k === 'number' || typeof k === 'bigint' || typeof k === 'string' && !isNaN(Number(k))
+							typeof k === 'number' || typeof k === 'bigint'
+							|| (typeof k === 'string' && !isNaN(Number(k)))
 						) as Array<number | bigint | string>;
 
-						// Sort numeric keys for range operations
-						comparableKeys.sort((a, b) => {
-							if (a > b) return 1;
-							if (a < b) return -1;
-							return 0;
-						});
-
-						let candidateIds = new Set<string>();
-						let hasRangeOperator = false;
-
-						// Extract range operators
-						const opValue = queryValue as ComparisonOperator<number | bigint | string>;
-
-						// Handle $gt
-						if (opValue.$gt !== undefined) {
-							hasRangeOperator = true;
-							const matchingKeys = comparableKeys.filter(k => k > opValue.$gt!);
-							for (const key of matchingKeys) {
+						const candidateIds = new Set<string>();
+						for (const key of comparableKeys) {
+							if (
+								(!hasGt || key > opValue.$gt!)
+								&& (!hasGte || key >= opValue.$gte!)
+								&& (!hasLt || key < opValue.$lt!)
+								&& (!hasLte || key <= opValue.$lte!)
+							) {
 								const ids = index.getIds(key);
 								if (ids) {
-									ids.forEach(id => candidateIds.add(id));
+									for (const id of ids) candidateIds.add(id);
 								}
 							}
 						}
 
-						// Handle $gte
-						if (opValue.$gte !== undefined) {
-							hasRangeOperator = true;
-							const matchingKeys = comparableKeys.filter(k => k >= opValue.$gte!);
-							for (const key of matchingKeys) {
-								const ids = index.getIds(key);
-								if (ids) {
-									ids.forEach(id => candidateIds.add(id));
-								}
-							}
+						if (candidateIds.size === 0) {
+							return results;
 						}
-
-						// Handle $lt
-						if (opValue.$lt !== undefined) {
-							hasRangeOperator = true;
-							const matchingKeys = comparableKeys.filter(k => k < opValue.$lt!);
-							for (const key of matchingKeys) {
-								const ids = index.getIds(key);
-								if (ids) {
-									ids.forEach(id => candidateIds.add(id));
-								}
-							}
-						}
-
-						// Handle $lte
-						if (opValue.$lte !== undefined) {
-							hasRangeOperator = true;
-							const matchingKeys = comparableKeys.filter(k => k <= opValue.$lte!);
-							for (const key of matchingKeys) {
-								const ids = index.getIds(key);
-								if (ids) {
-									ids.forEach(id => candidateIds.add(id));
-								}
-							}
-						}
-
-						if (
-							hasRangeOperator && (bestCandidateIds === null || candidateIds.size < bestCandidateIds.size)
-						) {
-							bestCandidateIds = candidateIds;
-						}
+						candidateSets.push(candidateIds);
 					}
 				}
 			}
+		}
 
-			// If we found a usable index
-			if (bestCandidateIds !== null) {
-				// Check all documents that match the indexed field
-				for (const id of bestCandidateIds) {
-					const doc = this.data.get(id);
-					if (!doc) continue;
+		if (candidateSets.length > 0) {
+			// Drive iteration from the smallest indexed candidate set and intersect with the rest.
+			candidateSets.sort((a, b) => a.size - b.size);
+			const primarySet = candidateSets[0]!;
+			const secondarySets = candidateSets.slice(1);
+			const remainingQueryEntries = satisfiedEqualityFields.size === queryEntries.length
+				? []
+				: queryEntries.filter(([key]) => !satisfiedEqualityFields.has(key));
 
-					let match = true;
-					// Check all conditions in the query
-					for (const [key, queryValue] of Object.entries(query)) {
-						if (!this.matchesValue(doc[key as keyof Schema], queryValue)) {
-							match = false;
-							break;
-						}
+			outer: for (const id of primarySet) {
+				for (let s = 0; s < secondarySets.length; s++) {
+					if (!secondarySets[s]!.has(id)) {
+						continue outer;
 					}
+				}
+				const doc = this.data.get(id);
+				if (!doc) continue;
 
-					if (match) {
-						results.push(doc);
+				for (let q = 0; q < remainingQueryEntries.length; q++) {
+					const [key, queryValue] = remainingQueryEntries[q]!;
+					if (!this.matchesValue(doc[key as keyof Schema], queryValue)) {
+						continue outer;
 					}
 				}
 
-				return results as Document<Schema>[];
+				results.push(doc);
 			}
+
+			return results;
 		}
 
 		// Fallback to scanning all documents if no index is available
 		for (const doc of this.data.values()) {
 			let match = true;
-			for (const [key, queryValue] of Object.entries(query)) {
+			for (let q = 0; q < queryEntries.length; q++) {
+				const [key, queryValue] = queryEntries[q]!;
 				if (!this.matchesValue(doc[key as keyof Schema], queryValue)) {
 					match = false;
 					break;
@@ -441,6 +424,7 @@ class DataStore<Schema> {
 	async dropDatabaseAsync(): Promise<void> {
 		this.data.clear();
 		this.indices.clear();
+		this.indexEntries = [];
 	}
 }
 
