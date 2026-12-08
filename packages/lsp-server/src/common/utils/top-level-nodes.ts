@@ -38,8 +38,27 @@ export function getRecoverableTopLevelNodes(
 
 /**
  * Returns the inclusive 0-based last line occupied by `node`.
- * Tree-sitter top-level directives often end at `{ row: lastLine + 1, column: 0 }`
- * because their trailing newline is included in the node span.
+ *
+ * Tree-sitter uses half-open `[startPosition, endPosition)` spans, and top-level
+ * directives typically include their trailing `\n`, placing `endPosition` at column 0
+ * of the following line.
+ *
+ * @example
+ * // 1. Trailing newline included (rows 0..2 belong to the first transaction):
+ * //   row 0: 2024-01-02 * "Lunch"\n
+ * //   row 1:   Expenses:Food 10 USD\n
+ * //   row 2:   Assets:Cash\n
+ * //   row 3: 2024-01-03 * "Coffee"\n
+ * //   start = { row: 0, column: 0 }, end = { row: 3, column: 0 } -> returns 2
+ * //   (avoids overlapping the next directive starting on row 3).
+ * //
+ * // 2. No trailing newline (e.g. EOF or inline node):
+ * //   row 0: 2024-01-01 open Assets:Cash
+ * //   start = { row: 0, column: 0 }, end = { row: 0, column: 27 } -> returns 0.
+ * //
+ * // 3. Zero-width node at line start (e.g. a `MISSING` recovery node):
+ * //   start = { row: 2, column: 0 }, end = { row: 2, column: 0 } -> returns 2
+ * //   (`end.row > start.row` prevents erroneously returning 1).
  */
 export function getNodeInclusiveEndRow(node: Parser.SyntaxNode): number {
 	const end = node.endPosition;
