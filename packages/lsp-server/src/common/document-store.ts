@@ -60,59 +60,48 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 			create: TextDocument.create,
 			update: (doc, changes, version) => {
 				const event: TextDocumentChange2 = { document: doc, fullContent: false, changes: [] };
-				const allIncremental = changes.length > 0
-					&& changes.every(TextDocumentContentChangeEvent.isIncremental);
-				let result: TextDocument;
+				const sequentialEdits: Parser.Edit[] = [];
+				let currentDoc = doc;
 
-				if (allIncremental) {
-					const sequentialEdits: Parser.Edit[] = [];
-					let currentDoc = doc;
-					for (const change of changes) {
-						if (!TextDocumentContentChangeEvent.isIncremental(change)) continue;
-						const rangeOffset = currentDoc.offsetAt(change.range.start);
-						const rangeLength = change.rangeLength
-							?? currentDoc.offsetAt(change.range.end) - rangeOffset;
-						const nextDoc = TextDocument.update(currentDoc, [change], version);
-						const newEndPos = nextDoc.positionAt(rangeOffset + change.text.length);
-						event.changes.push({
-							text: change.text,
-							range: change.range,
-							rangeOffset,
-							rangeLength,
-						});
-						sequentialEdits.push({
-							startPosition: { row: change.range.start.line, column: change.range.start.character },
-							oldEndPosition: { row: change.range.end.line, column: change.range.end.character },
-							newEndPosition: { row: newEndPos.line, column: newEndPos.character },
-							startIndex: rangeOffset,
-							oldEndIndex: rangeOffset + rangeLength,
-							newEndIndex: rangeOffset + change.text.length,
-						});
-						currentDoc = nextDoc;
+				for (const change of changes) {
+					if (!TextDocumentContentChangeEvent.isIncremental(change)) {
+						event.fullContent = true;
+						currentDoc = TextDocument.update(doc, changes, version);
+						sequentialEdits.length = 0;
+						break;
 					}
-					result = currentDoc;
-					event.document = result;
+					const rangeOffset = currentDoc.offsetAt(change.range.start);
+					const rangeLength = change.rangeLength
+						?? currentDoc.offsetAt(change.range.end) - rangeOffset;
+					const nextDoc = TextDocument.update(currentDoc, [change], version);
+					const newEndPos = nextDoc.positionAt(rangeOffset + change.text.length);
+					event.changes.push({
+						text: change.text,
+						range: change.range,
+						rangeOffset,
+						rangeLength,
+					});
+					sequentialEdits.push({
+						startPosition: { row: change.range.start.line, column: change.range.start.character },
+						oldEndPosition: { row: change.range.end.line, column: change.range.end.character },
+						newEndPosition: { row: newEndPos.line, column: newEndPos.character },
+						startIndex: rangeOffset,
+						oldEndIndex: rangeOffset + rangeLength,
+						newEndIndex: rangeOffset + change.text.length,
+					});
+					currentDoc = nextDoc;
+				}
+
+				if (changes.length === 0) {
+					currentDoc = TextDocument.update(doc, changes, version);
+				}
+				event.document = currentDoc;
+				if (sequentialEdits.length > 0) {
 					event.sequentialEdits = sequentialEdits;
-				} else {
-					result = TextDocument.update(doc, changes, version);
-					event.document = result;
-					for (const change of changes) {
-						if (!TextDocumentContentChangeEvent.isIncremental(change)) {
-							event.fullContent = true;
-							break;
-						}
-						const rangeOffset = doc.offsetAt(change.range.start);
-						event.changes.push({
-							text: change.text,
-							range: change.range,
-							rangeOffset,
-							rangeLength: change.rangeLength ?? doc.offsetAt(change.range.end) - rangeOffset,
-						});
-					}
 				}
 				this._onDidChangeContent2.fire(event);
 
-				return result;
+				return currentDoc;
 			},
 		});
 		this.listen(_connection);
