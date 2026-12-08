@@ -66,8 +66,6 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 				for (const change of changes) {
 					if (!TextDocumentContentChangeEvent.isIncremental(change)) {
 						event.fullContent = true;
-						currentDoc = TextDocument.update(doc, changes, version);
-						sequentialEdits.length = 0;
 						break;
 					}
 					const rangeOffset = currentDoc.offsetAt(change.range.start);
@@ -92,13 +90,12 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 					currentDoc = nextDoc;
 				}
 
-				if (changes.length === 0) {
+				if (event.fullContent || changes.length === 0) {
 					currentDoc = TextDocument.update(doc, changes, version);
-				}
-				event.document = currentDoc;
-				if (sequentialEdits.length > 0) {
+				} else {
 					event.sequentialEdits = sequentialEdits;
 				}
+				event.document = currentDoc;
 				this._onDidChangeContent2.fire(event);
 
 				return currentDoc;

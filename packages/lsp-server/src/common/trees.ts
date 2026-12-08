@@ -229,7 +229,7 @@ export class Trees {
 				}
 				const info = this._cache.get(e.document.uri);
 				if (info) {
-					if (e.sequentialEdits && e.sequentialEdits.length > 0) {
+					if (e.sequentialEdits?.length) {
 						info.edits.push({ edits: e.sequentialEdits, sequential: true });
 					} else {
 						info.edits.push({ edits: Trees.asEdits(e), sequential: false });
