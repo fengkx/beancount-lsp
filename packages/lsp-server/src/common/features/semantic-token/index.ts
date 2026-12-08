@@ -21,6 +21,7 @@ import {
 	encodePackedAbsTokens,
 	fastTokenTypeToIndex,
 	sortAndPackAbsTokens,
+	TOKEN_STRIDE,
 } from './token-builder';
 
 const DEFINITION_MODIFIER = 1 << TOKEN_MODIFIERS.indexOf('definition');
@@ -53,8 +54,17 @@ interface CachedSemanticTokensState {
 	tokens: SemanticTokens;
 }
 
-/** Each LSP semantic token occupies 5 integers: [line/deltaLine, col/deltaStart, length, type, modifiers]. */
-const TOKEN_STRIDE = 5;
+function copySlice(
+	dst: number[],
+	dstOffset: number,
+	src: readonly number[],
+	srcOffset: number,
+	count: number,
+): void {
+	for (let i = 0; i < count; i++) {
+		dst[dstOffset + i] = src[srcOffset + i]!;
+	}
+}
 
 /**
  * Binary search flat packed 5-tuples `[row, col, len, typeIdx, mods]` for the first token index
@@ -88,31 +98,18 @@ function splicePackedAbsTokens(
 ): number[] {
 	const prefixEndOffset = prefixEndTok * TOKEN_STRIDE;
 	const suffixStartOffset = suffixStartTok * TOKEN_STRIDE;
-	const suffixTokCount = (prevAbs.length - suffixStartOffset) / TOKEN_STRIDE;
+	const suffixByteLen = prevAbs.length - suffixStartOffset;
 	const middleLen = middlePackedAbs.length;
-	const nextAbs = new Array<number>(prefixEndOffset + middleLen + suffixTokCount * TOKEN_STRIDE);
+	const nextAbs = new Array<number>(prefixEndOffset + middleLen + suffixByteLen);
 
-	for (let i = 0; i < prefixEndOffset; i++) {
-		nextAbs[i] = prevAbs[i]!;
-	}
-	for (let i = 0; i < middleLen; i++) {
-		nextAbs[prefixEndOffset + i] = middlePackedAbs[i]!;
-	}
+	copySlice(nextAbs, 0, prevAbs, 0, prefixEndOffset);
+	copySlice(nextAbs, prefixEndOffset, middlePackedAbs, 0, middleLen);
 
 	const suffixWriteStart = prefixEndOffset + middleLen;
-	if (lineDelta === 0) {
-		for (let i = 0; i < suffixTokCount * TOKEN_STRIDE; i++) {
-			nextAbs[suffixWriteStart + i] = prevAbs[suffixStartOffset + i]!;
-		}
-	} else {
-		for (let t = 0; t < suffixTokCount; t++) {
-			const src = suffixStartOffset + t * TOKEN_STRIDE;
-			const dst = suffixWriteStart + t * TOKEN_STRIDE;
-			nextAbs[dst] = prevAbs[src]! + lineDelta;
-			nextAbs[dst + 1] = prevAbs[src + 1]!;
-			nextAbs[dst + 2] = prevAbs[src + 2]!;
-			nextAbs[dst + 3] = prevAbs[src + 3]!;
-			nextAbs[dst + 4] = prevAbs[src + 4]!;
+	copySlice(nextAbs, suffixWriteStart, prevAbs, suffixStartOffset, suffixByteLen);
+	if (lineDelta !== 0) {
+		for (let offset = suffixWriteStart; offset < nextAbs.length; offset += TOKEN_STRIDE) {
+			nextAbs[offset]! += lineDelta;
 		}
 	}
 
@@ -148,18 +145,16 @@ function spliceEncodedSemanticTokens(
 	const lastChar = middleLen > 0 ? middlePackedAbs[middleLen - TOKEN_STRIDE + 1]! : prevCharBeforeMiddle;
 
 	const nextEncoded = new Array<number>(prefixEndOffset + middleLen + suffixByteLen);
-	for (let i = 0; i < prefixEndOffset; i++) {
-		nextEncoded[i] = prevEncoded[i]!;
-	}
-	for (let i = 0; i < middleLen; i++) {
-		nextEncoded[prefixEndOffset + i] = middleEncoded[i]!;
-	}
+	copySlice(nextEncoded, 0, prevEncoded, 0, prefixEndOffset);
+	copySlice(nextEncoded, prefixEndOffset, middleEncoded, 0, middleLen);
 
 	let editDeleteCount = suffixStartOffset - prefixEndOffset;
 	let editData = middleEncoded;
 
 	if (suffixByteLen > 0) {
 		const suffixWriteStart = prefixEndOffset + middleLen;
+		copySlice(nextEncoded, suffixWriteStart, prevEncoded, suffixStartOffset, suffixByteLen);
+
 		const firstSuffixRow = nextAbs[suffixWriteStart]!;
 		const firstSuffixCol = nextAbs[suffixWriteStart + 1]!;
 		const firstSuffixDeltaLine = firstSuffixRow - lastLine;
@@ -169,14 +164,6 @@ function spliceEncodedSemanticTokens(
 
 		nextEncoded[suffixWriteStart] = firstSuffixDeltaLine;
 		nextEncoded[suffixWriteStart + 1] = firstSuffixDeltaStart;
-		nextEncoded[suffixWriteStart + 2] = prevEncoded[suffixStartOffset + 2]!;
-		nextEncoded[suffixWriteStart + 3] = prevEncoded[suffixStartOffset + 3]!;
-		nextEncoded[suffixWriteStart + 4] = prevEncoded[suffixStartOffset + 4]!;
-
-		// Subsequent suffix tokens are encoded relative to each other and remain unchanged
-		for (let i = TOKEN_STRIDE; i < suffixByteLen; i++) {
-			nextEncoded[suffixWriteStart + i] = prevEncoded[suffixStartOffset + i]!;
-		}
 
 		// Include the boundary token in the LSP delta edit only when its relative delta changed
 		if (
@@ -186,11 +173,7 @@ function spliceEncodedSemanticTokens(
 			editDeleteCount += TOKEN_STRIDE;
 			editData = [
 				...middleEncoded,
-				firstSuffixDeltaLine,
-				firstSuffixDeltaStart,
-				nextEncoded[suffixWriteStart + 2]!,
-				nextEncoded[suffixWriteStart + 3]!,
-				nextEncoded[suffixWriteStart + 4]!,
+				...nextEncoded.slice(suffixWriteStart, suffixWriteStart + TOKEN_STRIDE),
 			];
 		}
 	}
@@ -289,6 +272,21 @@ export class SemanticTokenFeature implements Feature {
 		return String(++this.resultSeq);
 	}
 
+	private cacheState(
+		uri: string,
+		tree: Tree,
+		treeId: number | undefined,
+		packedAbs: number[],
+		data: number[],
+	): CachedSemanticTokensState {
+		const resultId = this.nextResultId();
+		const tokens: SemanticTokens = { resultId, data };
+		const nextState: CachedSemanticTokensState = { treeId, resultId, packedAbs, tokens };
+		this.tokensByTree.set(tree, tokens);
+		this.stateByUri.set(uri, nextState);
+		return nextState;
+	}
+
 	private async computeIncrementalState(
 		uri: string,
 		tree: Tree,
@@ -325,27 +323,18 @@ export class SemanticTokenFeature implements Feature {
 			suffixStartTok,
 		);
 
-		const resultId = this.nextResultId();
-		const tokens: SemanticTokens = { resultId, data: nextEncoded };
-		const nextState: CachedSemanticTokensState = {
-			treeId,
-			resultId,
-			packedAbs: nextAbs,
-			tokens,
+		return {
+			state: this.cacheState(uri, tree, treeId, nextAbs, nextEncoded),
+			incrementalEdit: edit,
 		};
-		this.tokensByTree.set(tree, tokens);
-		this.stateByUri.set(uri, nextState);
-		return { state: nextState, incrementalEdit: edit };
 	}
 
 	private async computeFullState(
 		uri: string,
 		tree: Tree,
 	): Promise<{ state: CachedSemanticTokensState; incrementalEdit?: SemanticTokensEdit }> {
-		const treeId = typeof this.trees.getTreeId === 'function' ? this.trees.getTreeId(tree) : undefined;
-		const delta: TreeDelta | undefined = typeof this.trees.getTreeDelta === 'function'
-			? this.trees.getTreeDelta(tree)
-			: undefined;
+		const treeId = this.trees.getTreeId?.(tree);
+		const delta = this.trees.getTreeDelta?.(tree);
 
 		const prevState = this.stateByUri.get(uri);
 		if (prevState && treeId !== undefined && prevState.treeId === treeId) {
@@ -353,12 +342,7 @@ export class SemanticTokenFeature implements Feature {
 		}
 
 		// Incremental fast path: re-query only the changed line range and splice into previous tokens
-		if (
-			prevState
-			&& delta
-			&& prevState.treeId !== undefined
-			&& prevState.treeId === delta.previousTreeId
-		) {
+		if (prevState && delta && prevState.treeId !== undefined && prevState.treeId === delta.previousTreeId) {
 			return await this.computeIncrementalState(uri, tree, treeId, prevState, delta);
 		}
 
@@ -366,17 +350,7 @@ export class SemanticTokenFeature implements Feature {
 		const matches = await TreeQuery.getQueryByTokenName('semantic_tokens').matches(tree);
 		const packedAbs = sortAndPackAbsTokens(extractCompactTokensFromMatches(matches));
 		const data = encodePackedAbsTokens(packedAbs);
-		const resultId = this.nextResultId();
-		const tokens: SemanticTokens = { resultId, data };
-		const nextState: CachedSemanticTokensState = {
-			treeId,
-			resultId,
-			packedAbs,
-			tokens,
-		};
-		this.tokensByTree.set(tree, tokens);
-		this.stateByUri.set(uri, nextState);
-		return { state: nextState };
+		return { state: this.cacheState(uri, tree, treeId, packedAbs, data) };
 	}
 
 	protected async provideSemanticToken(params: SemanticTokensParams): Promise<SemanticTokens> {

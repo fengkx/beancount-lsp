@@ -1,6 +1,9 @@
 import { TOKEN_TYPES, TokenTypes, tokenTypeToIndex } from '@bean-lsp/shared';
-import { SemanticTokens, SemanticTokensBuilder } from 'vscode-languageserver';
+import { SemanticTokens } from 'vscode-languageserver';
 import type * as Parser from 'web-tree-sitter';
+
+/** Each LSP semantic token occupies 5 integers: [line/deltaLine, col/deltaStart, length, type, modifiers]. */
+export const TOKEN_STRIDE = 5;
 
 const TOKEN_TYPE_INDEX_MAP = new Map<string, number>(
 	TOKEN_TYPES.map((type, idx) => [type, idx]),
@@ -10,82 +13,6 @@ const STRING_TYPE_INDEX = TOKEN_TYPE_INDEX_MAP.get('string') ?? tokenTypeToIndex
 
 export function fastTokenTypeToIndex(tokenType: TokenTypes): number {
 	return TOKEN_TYPE_INDEX_MAP.get(tokenType) ?? tokenTypeToIndex(tokenType);
-}
-
-export class TokenBuilder {
-	builder: SemanticTokensBuilder;
-	lastToken: { row: number; column: number } = { row: 0, column: 0 };
-	absTokens: Array<{
-		row: number;
-		column: number;
-		length: number;
-		tokenType: TokenTypes;
-		tokenModifiers: number;
-		dropped?: boolean;
-	}> = [];
-	constructor() {
-		this.builder = new SemanticTokensBuilder();
-	}
-
-	push(row: number, column: number, length: number, tokenType: TokenTypes, tokenModifiers = 0) {
-		this.absTokens.push({ row, column, length, tokenType, tokenModifiers });
-	}
-
-	buildSingleCaptureTokens(matches: Parser.QueryMatch[], tokenType: TokenTypes, tokenModifiers = 0) {
-		for (const m of matches) {
-			const node = m.captures[0]?.node;
-			if (!node) {
-				continue;
-			}
-			const line = node.startPosition.row;
-			const startChar = node.startPosition.column;
-			const length = node.endIndex - node.startIndex;
-
-			this.push(line, startChar, length, tokenType, tokenModifiers);
-		}
-	}
-
-	build(): SemanticTokens {
-		const tokens = this.absTokens;
-		tokens.sort((a, b) => {
-			if (a.row !== b.row) {
-				return a.row - b.row;
-			}
-			if (a.column !== b.column) {
-				return a.column - b.column;
-			}
-			if (a.length === b.length) {
-				if (a.tokenType === 'string') {
-					a.dropped = true;
-				}
-				if (b.tokenType === 'string') {
-					a.dropped = true;
-				}
-			}
-			return a.length - b.length;
-		});
-
-		const data: number[] = [];
-		let prevLine = 0;
-		let prevChar = 0;
-		for (let i = 0; i < tokens.length; i++) {
-			const token = tokens[i]!;
-			if (token.dropped) continue;
-			const deltaLine = token.row - prevLine;
-			const deltaStart = deltaLine === 0 ? token.column - prevChar : token.column;
-			data.push(
-				deltaLine,
-				deltaStart,
-				token.length,
-				fastTokenTypeToIndex(token.tokenType),
-				token.tokenModifiers,
-			);
-			prevLine = token.row;
-			prevChar = token.column;
-			this.lastToken = { row: token.row, column: token.column };
-		}
-		return { data };
-	}
 }
 
 export interface CompactAbsToken {
@@ -98,8 +25,9 @@ export interface CompactAbsToken {
 }
 
 /**
- * Sort and deduplicate absolute semantic tokens using the exact same rules as TokenBuilder,
- * returning flat 5-tuples `[row, col, len, typeIdx, modifiers]`.
+ * Sort and deduplicate absolute semantic tokens (dropping `'string'` tokens that overlap
+ * an exact same-range token of a more specific type), returning flat 5-tuples
+ * `[row, col, len, typeIdx, modifiers]`.
  */
 export function sortAndPackAbsTokens(tokens: CompactAbsToken[]): number[] {
 	tokens.sort((a, b) => {
@@ -107,7 +35,7 @@ export function sortAndPackAbsTokens(tokens: CompactAbsToken[]): number[] {
 		if (a.column !== b.column) return a.column - b.column;
 		if (a.length === b.length) {
 			if (a.typeIdx === STRING_TYPE_INDEX) a.dropped = true;
-			if (b.typeIdx === STRING_TYPE_INDEX) a.dropped = true;
+			if (b.typeIdx === STRING_TYPE_INDEX) b.dropped = true;
 		}
 		return a.length - b.length;
 	});
@@ -133,7 +61,7 @@ export function encodePackedAbsTokens(
 	const data = new Array<number>(len);
 	let prevLine = startPrevLine;
 	let prevChar = startPrevChar;
-	for (let i = 0; i < len; i += 5) {
+	for (let i = 0; i < len; i += TOKEN_STRIDE) {
 		const row = packedAbs[i]!;
 		const col = packedAbs[i + 1]!;
 		const deltaLine = row - prevLine;
@@ -146,4 +74,37 @@ export function encodePackedAbsTokens(
 		prevChar = col;
 	}
 	return data;
+}
+
+export class TokenBuilder {
+	private readonly absTokens: CompactAbsToken[] = [];
+
+	push(row: number, column: number, length: number, tokenType: TokenTypes, tokenModifiers = 0) {
+		this.absTokens.push({
+			row,
+			column,
+			length,
+			typeIdx: fastTokenTypeToIndex(tokenType),
+			modifiers: tokenModifiers,
+		});
+	}
+
+	buildSingleCaptureTokens(matches: Parser.QueryMatch[], tokenType: TokenTypes, tokenModifiers = 0) {
+		for (const m of matches) {
+			const node = m.captures[0]?.node;
+			if (!node) continue;
+			this.push(
+				node.startPosition.row,
+				node.startPosition.column,
+				node.endIndex - node.startIndex,
+				tokenType,
+				tokenModifiers,
+			);
+		}
+	}
+
+	build(): SemanticTokens {
+		const packed = sortAndPackAbsTokens(this.absTokens);
+		return { data: encodePackedAbsTokens(packed) };
+	}
 }

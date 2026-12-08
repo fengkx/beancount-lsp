@@ -13,16 +13,13 @@ import { hasChineseChar, segmentText } from './completions/chinese-pinyin';
  */
 /** Fast path for pure non-Chinese text: avoids invoking pinyin-pro altogether. */
 function createAsciiFilterString(text: string, originalText: string): string {
-	const segments = segmentText(text);
 	const variations = new Set<string>([originalText]);
 	const wordFirstLetters: string[] = [];
-	for (let i = 0; i < segments.length; i++) {
-		const segment = segments[i]!;
-		if (segment.type === 'latin') {
-			const { variations: latinVars, firstLetters } = processLatinSegment(segment.text);
-			for (let j = 0; j < latinVars.length; j++) variations.add(latinVars[j]!);
-			for (let j = 0; j < firstLetters.length; j++) wordFirstLetters.push(firstLetters[j]!);
-		}
+	for (const segment of segmentText(text)) {
+		if (segment.type !== 'latin') continue;
+		const { variations: latinVars, firstLetters } = processLatinSegment(segment.text);
+		for (const v of latinVars) variations.add(v);
+		wordFirstLetters.push(...firstLetters);
 	}
 	if (wordFirstLetters.length > 1) {
 		variations.add(wordFirstLetters.join(''));
@@ -57,26 +54,23 @@ export function createFilterString(text: string, enablePinyin: boolean = true): 
 	}
 
 	// Single-pass segmentation & pinyin conversion: compute pinyin() once per Chinese segment
-	const segments = segmentText(text);
 	const fullPinyinTokens: string[] = [];
 	const processedSegments: string[] = [];
 	const wordFirstLetters: string[] = [];
 	let enhancedFirstLetters = '';
 
-	for (let i = 0; i < segments.length; i++) {
-		const segment = segments[i]!;
+	for (const segment of segmentText(text)) {
 		if (segment.type === 'chinese') {
 			const pyArr = pinyin(segment.text, { toneType: 'none', type: 'array' });
 			let segFull = '';
 			let segInitials = '';
-			for (let j = 0; j < pyArr.length; j++) {
-				const p = pyArr[j]!.toLowerCase();
+			for (const rawPy of pyArr) {
+				const p = rawPy.toLowerCase();
 				if (p.length > 0) {
 					fullPinyinTokens.push(p);
 					segFull += p;
-					const ch0 = p[0]!;
-					segInitials += ch0;
-					wordFirstLetters.push(ch0);
+					segInitials += p[0]!;
+					wordFirstLetters.push(p[0]!);
 				}
 			}
 			if (segFull) processedSegments.push(segFull);
@@ -86,8 +80,8 @@ export function createFilterString(text: string, enablePinyin: boolean = true): 
 			}
 		} else if (segment.type === 'latin') {
 			const { variations, firstLetters } = processLatinSegment(segment.text);
-			for (let j = 0; j < variations.length; j++) processedSegments.push(variations[j]!);
-			for (let j = 0; j < firstLetters.length; j++) wordFirstLetters.push(firstLetters[j]!);
+			processedSegments.push(...variations);
+			wordFirstLetters.push(...firstLetters);
 			const lowerLatin = segment.text.toLowerCase();
 			enhancedFirstLetters += lowerLatin;
 			fullPinyinTokens.push(lowerLatin);
@@ -96,17 +90,10 @@ export function createFilterString(text: string, enablePinyin: boolean = true): 
 		}
 	}
 
-	const fullPinyin = fullPinyinTokens.join(' ');
-	const combinedFirstLetters = wordFirstLetters.join('');
-
-	const uniqueVariations = new Set<string>();
-	uniqueVariations.add(originalText);
+	const uniqueVariations = new Set<string>([originalText, ...processedSegments]);
 	if (enhancedFirstLetters) uniqueVariations.add(enhancedFirstLetters);
-	if (fullPinyin) uniqueVariations.add(fullPinyin);
-	if (combinedFirstLetters) uniqueVariations.add(combinedFirstLetters);
-	for (let i = 0; i < processedSegments.length; i++) {
-		uniqueVariations.add(processedSegments[i]!);
-	}
+	if (fullPinyinTokens.length > 0) uniqueVariations.add(fullPinyinTokens.join(' '));
+	if (wordFirstLetters.length > 0) uniqueVariations.add(wordFirstLetters.join(''));
 	addSubsequencePatterns(uniqueVariations, enhancedFirstLetters);
 
 	return Array.from(uniqueVariations).join(' ');

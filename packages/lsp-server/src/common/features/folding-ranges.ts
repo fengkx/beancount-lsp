@@ -8,7 +8,7 @@ import {
 } from 'vscode-languageserver';
 import type Parser from 'web-tree-sitter';
 import { DocumentStore } from '../document-store';
-import { Trees } from '../trees';
+import { TreeDelta, Trees } from '../trees';
 import { getNodeInclusiveEndRow, getTopLevelNamedNodesInRowRange } from '../utils/top-level-nodes';
 import { Feature } from './types';
 
@@ -92,11 +92,7 @@ export class FoldingRangeFeature implements Feature {
 	private computeRangesIncremental(
 		tree: Parser.Tree,
 		prevRanges: FoldingRange[],
-		dirtyOldStartRow: number,
-		dirtyOldEndRow: number,
-		dirtyNewStartRow: number,
-		dirtyNewEndRow: number,
-		lineDelta: number,
+		delta: TreeDelta,
 	): FoldingRange[] {
 		const result: FoldingRange[] = [];
 
@@ -104,43 +100,35 @@ export class FoldingRangeFeature implements Feature {
 		let suffixStart = prevRanges.length;
 		for (let i = 0; i < prevRanges.length; i++) {
 			const r = prevRanges[i]!;
-			if (rangeEndRowInclusive(r) < dirtyOldStartRow) {
+			if (rangeEndRowInclusive(r) < delta.dirtyOldStartRow) {
 				result.push(r);
-			} else if (r.startLine > dirtyOldEndRow) {
+			} else if (r.startLine > delta.dirtyOldEndRow) {
 				suffixStart = i;
 				break;
 			}
 		}
 
 		// 2. Collect dirty ranges from newTree using shared binary search over top-level children
-		const dirtyNodes = getTopLevelNamedNodesInRowRange(tree.rootNode, dirtyNewStartRow, dirtyNewEndRow);
-		for (let i = 0; i < dirtyNodes.length; i++) {
-			const node = dirtyNodes[i]!;
-			if (node.startPosition.row >= dirtyNewStartRow && getNodeInclusiveEndRow(node) <= dirtyNewEndRow) {
+		for (const node of getTopLevelNamedNodesInRowRange(tree.rootNode, delta.dirtyNewStartRow, delta.dirtyNewEndRow)) {
+			if (node.startPosition.row >= delta.dirtyNewStartRow && getNodeInclusiveEndRow(node) <= delta.dirtyNewEndRow) {
 				collectFoldingFromNode(node, result);
 			}
 		}
 
 		// 3. Append shifted suffix ranges strictly after dirtyOldEndRow
-		if (suffixStart < prevRanges.length) {
-			if (lineDelta === 0) {
-				for (let i = suffixStart; i < prevRanges.length; i++) {
-					result.push(prevRanges[i]!);
-				}
-			} else {
-				for (let i = suffixStart; i < prevRanges.length; i++) {
-					const r = prevRanges[i]!;
-					result.push(
-						FoldingRange.create(
-							r.startLine + lineDelta,
-							r.endLine + lineDelta,
-							r.startCharacter,
-							r.endCharacter,
-							r.kind,
-						),
-					);
-				}
-			}
+		for (let i = suffixStart; i < prevRanges.length; i++) {
+			const r = prevRanges[i]!;
+			result.push(
+				delta.lineDelta === 0
+					? r
+					: FoldingRange.create(
+						r.startLine + delta.lineDelta,
+						r.endLine + delta.lineDelta,
+						r.startCharacter,
+						r.endCharacter,
+						r.kind,
+					),
+			);
 		}
 
 		return result;
@@ -153,25 +141,14 @@ export class FoldingRangeFeature implements Feature {
 			if (cached) return cached;
 
 			try {
-				const treeId = typeof this._trees.getTreeId === 'function' ? (this._trees.getTreeId(tree) ?? 0) : 0;
-				const prev = treeId > 0 ? this.uriCache.get(document.uri) : undefined;
-				const delta = typeof this._trees.getTreeDelta === 'function' ? this._trees.getTreeDelta(tree) : undefined;
-				let result: FoldingRange[];
-				if (prev && delta && delta.previousTreeId === prev.treeId) {
-					result = this.computeRangesIncremental(
-						tree,
-						prev.ranges,
-						delta.dirtyOldStartRow,
-						delta.dirtyOldEndRow,
-						delta.dirtyNewStartRow,
-						delta.dirtyNewEndRow,
-						delta.lineDelta,
-					);
-				} else {
-					result = this.computeFullRanges(tree);
-				}
+				const treeId = this._trees.getTreeId?.(tree);
+				const prev = treeId !== undefined ? this.uriCache.get(document.uri) : undefined;
+				const delta = this._trees.getTreeDelta?.(tree);
+				const result = prev && delta && delta.previousTreeId === prev.treeId
+					? this.computeRangesIncremental(tree, prev.ranges, delta)
+					: this.computeFullRanges(tree);
 				this.treeCache.set(tree, result);
-				if (treeId > 0) {
+				if (treeId !== undefined) {
 					this.uriCache.set(document.uri, { treeId, ranges: result });
 				}
 				return result;

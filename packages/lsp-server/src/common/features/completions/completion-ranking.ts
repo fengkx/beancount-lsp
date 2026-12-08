@@ -64,22 +64,16 @@ export function rankTextMatchTier(
 	const filter = filterMeta ? filterMeta.lower : filterText.toLowerCase();
 	const filterTokens = filterMeta ? filterMeta.tokensLower : filter.split(/\s+/).filter(Boolean);
 
-	for (let i = 0; i < filterTokens.length; i++) {
-		if (filterTokens[i] === normalizedQuery) return 5;
-	}
+	if (filterTokens.some(token => token === normalizedQuery)) return 5;
 	if (labelLower.startsWith(normalizedQuery)) return 4;
-	for (let i = 0; i < filterTokens.length; i++) {
-		if (filterTokens[i]!.startsWith(normalizedQuery)) return 4;
-	}
+	if (filterTokens.some(token => token.startsWith(normalizedQuery))) return 4;
 	if (labelLower.includes(normalizedQuery)) return 3;
 	if (filter.includes(normalizedQuery)) return 2;
-	if (normalizedQuery.length >= 2) {
-		for (let i = 0; i < filterTokens.length; i++) {
-			const token = filterTokens[i]!;
-			if (token.length >= normalizedQuery.length && isSubsequence(normalizedQuery, token)) {
-				return 1;
-			}
-		}
+	if (
+		normalizedQuery.length >= 2
+		&& filterTokens.some(token => token.length >= normalizedQuery.length && isSubsequence(normalizedQuery, token))
+	) {
+		return 1;
 	}
 	return 0;
 }

@@ -20,18 +20,9 @@ export function hasChineseChar(text: string): boolean {
 	for (let i = 0; i < text.length; i++) {
 		const code = text.charCodeAt(i);
 		if (code < 0x3400) continue;
-		if (
-			(code >= 0x4E00 && code <= 0x9FFF)
-			|| (code >= 0x3400 && code <= 0x4DBF)
-			|| (code >= 0xF900 && code <= 0xFAFF)
-		) {
-			return true;
-		}
-		if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
-			const cp = text.codePointAt(i);
-			if (cp !== undefined && isChineseCodePoint(cp)) return true;
-			i++;
-		}
+		const cp = code >= 0xD800 && code <= 0xDBFF ? text.codePointAt(i)! : code;
+		if (isChineseCodePoint(cp)) return true;
+		if (cp > 0xFFFF) i++;
 	}
 	return false;
 }

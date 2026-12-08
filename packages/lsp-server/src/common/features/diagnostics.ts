@@ -662,10 +662,8 @@ export class DiagnosticsFeature implements Feature {
 			this.throwIfCancelled(token);
 
 			const configKey = `${config.tolerance}:${config.warnOnIncompleteTransaction ? '1' : '0'}`;
-			const treeId = typeof this.trees.getTreeId === 'function' ? this.trees.getTreeId(tree) : undefined;
-			const delta: TreeDelta | undefined = typeof this.trees.getTreeDelta === 'function'
-				? this.trees.getTreeDelta(tree)
-				: undefined;
+			const treeId = this.trees.getTreeId?.(tree);
+			const delta = this.trees.getTreeDelta?.(tree);
 			const prevState = this.incrementalStateByUri.get(document.uri);
 			const hasError = tree.rootNode.hasError();
 
