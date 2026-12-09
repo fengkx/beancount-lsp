@@ -216,6 +216,7 @@ export class PriceMap {
 	private mainCurrency: string | null = null;
 	private scopedMainCurrencies = new Map<string, string | null>();
 	private currencyUsageCaches = new Map<string, Map<string, number>>();
+	private currencyUsageVersions = new Map<string, number>();
 	private lastCurrencyUsageUpdates = new Map<string, number>();
 	private allowedCurrencies: Set<string> | null = null;
 	private scopedAllowedCurrencies = new Map<string, Set<string> | null>();
@@ -334,8 +335,14 @@ export class PriceMap {
 	async getMostUsedCurrency(scopeUri?: string): Promise<string> {
 		const scopeKey = this.getScopeKey(scopeUri);
 		const cachedUsage = this.currencyUsageCaches.get(scopeKey);
+		const symbolVersion = this.symbolIndex.getAggregateMutationVersion?.();
 		const now = Date.now();
-		if (cachedUsage && cachedUsage.size > 0 && now - (this.lastCurrencyUsageUpdates.get(scopeKey) ?? 0) < 10 * 60 * 1000) {
+		const cacheValid = cachedUsage
+			&& cachedUsage.size > 0
+			&& (symbolVersion !== undefined
+				? this.currencyUsageVersions.get(scopeKey) === symbolVersion
+				: now - (this.lastCurrencyUsageUpdates.get(scopeKey) ?? 0) < 10 * 60 * 1000);
+		if (cacheValid) {
 			return this.pickMostUsedCurrency(cachedUsage);
 		}
 
@@ -413,6 +420,9 @@ export class PriceMap {
 		}
 
 		this.currencyUsageCaches.set(scopeKey, currencyUsage);
+		if (symbolVersion !== undefined) {
+			this.currencyUsageVersions.set(scopeKey, symbolVersion);
+		}
 		this.lastCurrencyUsageUpdates.set(scopeKey, now);
 
 		return this.pickMostUsedCurrency(currencyUsage);
@@ -661,7 +671,9 @@ export class PriceMap {
 		}
 
 		const allCurrencies = Array.from(directEdges.keys());
-		logger.debug(`Indexed price graph built with ${allCurrencies.length} currencies (${allPriceDeclarations.length} prices)`);
+		logger.debug(
+			`Indexed price graph built with ${allCurrencies.length} currencies (${allPriceDeclarations.length} prices)`,
+		);
 
 		return {
 			byCommodity,
@@ -953,6 +965,7 @@ export class PriceMap {
 		this.cacheEpoch++;
 		for (const scopeKey of scopeKeys) {
 			this.currencyUsageCaches.delete(scopeKey);
+			this.currencyUsageVersions.delete(scopeKey);
 			this.lastCurrencyUsageUpdates.delete(scopeKey);
 			this.priceIndexes.delete(scopeKey);
 			this.priceIndexUpdatedAt.delete(scopeKey);
@@ -966,6 +979,7 @@ export class PriceMap {
 	 */
 	invalidateAllCaches(): void {
 		this.currencyUsageCaches.clear();
+		this.currencyUsageVersions.clear();
 		this.lastCurrencyUsageUpdates.clear();
 		this.invalidateConversionCaches();
 	}

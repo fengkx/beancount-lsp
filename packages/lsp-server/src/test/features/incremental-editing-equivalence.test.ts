@@ -499,6 +499,55 @@ describe('incremental local diagnostics equivalence', () => {
 
 		trees.dispose();
 	});
+
+	it('performs full balance scan when file shrinks from >10000 lines back to <=10000 lines', async () => {
+		const uri = 'file:///diag-shrink-balance.bean';
+		// Incomplete balance line near the top + padding comments pushing lineCount > 10000
+		const header = [
+			'2025-01-01 open Assets:Cash CNY',
+			'2025-01-02 balance Assets:Cash',
+		];
+		const padding = Array.from({ length: 10005 }, (_, i) => `; pad ${i}`);
+		const initial = [...header, ...padding].join('\n');
+		const store = createFakeDocumentStore(TextDocument.create(uri, 'beancount', 1, initial));
+		expect(store.doc.lineCount).toBeGreaterThan(10000);
+
+		const trees = new Trees(store as never);
+		type DiagInternals = {
+			computeLocalDiagnostics(
+				document: TextDocument,
+				token: CancellationToken,
+				config: { tolerance: number; warnOnIncompleteTransaction: boolean },
+			): Promise<Diagnostic[]>;
+		};
+		const diagConfig = { tolerance: 0.005, warnOnIncompleteTransaction: true };
+		const incrementalDiag = new DiagnosticsFeature(
+			store as never,
+			trees,
+			BeancountOptionsManager.getInstance(),
+			undefined,
+		) as unknown as DiagInternals;
+
+		// Above 10,000 lines: balance scan is skipped even though tree hasError() === true
+		const overLimit = await incrementalDiag.computeLocalDiagnostics(store.doc, CancellationToken.None, diagConfig);
+		expect(overLimit.some(d => d.code === 'balance-missing-amount')).toBe(false);
+
+		// Delete 20 padding lines from the tail -> file shrinks to <= 10,000 lines via incremental edit
+		const tailStart = store.doc.lineCount - 20;
+		store.applySingleEdit(
+			{ start: { line: tailStart, character: 0 }, end: { line: store.doc.lineCount - 1, character: 20 } },
+			'',
+		);
+		expect(store.doc.lineCount).toBeLessThanOrEqual(10000);
+
+		// Must rescan full document and report the incomplete balance line at row 1
+		const underLimit = await incrementalDiag.computeLocalDiagnostics(store.doc, CancellationToken.None, diagConfig);
+		const missingBalance = underLimit.filter(d => d.code === 'balance-missing-amount');
+		expect(missingBalance).toHaveLength(1);
+		expect(missingBalance[0]!.range.start.line).toBe(1);
+
+		trees.dispose();
+	});
 });
 
 describe('completion fallback local window on large documents', () => {

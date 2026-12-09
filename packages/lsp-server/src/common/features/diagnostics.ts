@@ -68,11 +68,13 @@ interface InvalidAccountRootOccurrence {
 	diagnostic: Diagnostic;
 }
 
+const MAX_INCOMPLETE_BALANCE_SCAN_LINES = 10000;
+
 interface IncrementalLocalDiagnosticsState {
 	treeId: number;
 	configKey: string;
 	optionsRevision: number;
-	hadError: boolean;
+	scannedIncompleteBalance: boolean;
 	txnDiagnostics: Diagnostic[];
 	balanceDiagnostics: Diagnostic[];
 	invalidRootOccurrences: InvalidAccountRootOccurrence[];
@@ -581,8 +583,7 @@ export class DiagnosticsFeature implements Feature {
 
 		const dirtyTxnDiags = await this.validateTransactions(
 			dirtyTransactions.filter(
-				t =>
-					t.headerRange.start.line >= delta.dirtyNewStartRow
+				t => t.headerRange.start.line >= delta.dirtyNewStartRow
 					&& t.headerRange.start.line <= delta.dirtyNewEndRow,
 			),
 			document,
@@ -597,10 +598,11 @@ export class DiagnosticsFeature implements Feature {
 			dirtyTxnDiags,
 		);
 
+		const shouldScanIncompleteBalance = document.lineCount <= MAX_INCOMPLETE_BALANCE_SCAN_LINES && hasError;
 		let balanceDiagnostics: Diagnostic[];
-		if (document.lineCount > 10000 || !hasError) {
+		if (!shouldScanIncompleteBalance) {
 			balanceDiagnostics = [];
-		} else if (prevState.hadError) {
+		} else if (prevState.scannedIncompleteBalance) {
 			const dirtyBalanceDiags = this.scanIncompleteBalanceLines(
 				document,
 				delta.dirtyNewStartRow,
@@ -634,7 +636,7 @@ export class DiagnosticsFeature implements Feature {
 			treeId,
 			configKey,
 			optionsRevision: this.optionsRevision,
-			hadError: hasError,
+			scannedIncompleteBalance: shouldScanIncompleteBalance,
 			txnDiagnostics,
 			balanceDiagnostics,
 			invalidRootOccurrences,
@@ -695,7 +697,8 @@ export class DiagnosticsFeature implements Feature {
 			const txnDiagnostics = await this.validateTransactions(transactions, document, token, config);
 			this.throwIfCancelled(token);
 
-			const balanceDiagnostics = document.lineCount <= 10000 && hasError
+			const shouldScanIncompleteBalance = document.lineCount <= MAX_INCOMPLETE_BALANCE_SCAN_LINES && hasError;
+			const balanceDiagnostics = shouldScanIncompleteBalance
 				? this.scanIncompleteBalanceLines(document, 0, document.lineCount - 1)
 				: [];
 
@@ -707,7 +710,7 @@ export class DiagnosticsFeature implements Feature {
 					treeId,
 					configKey,
 					optionsRevision: this.optionsRevision,
-					hadError: hasError,
+					scannedIncompleteBalance: shouldScanIncompleteBalance,
 					txnDiagnostics,
 					balanceDiagnostics,
 					invalidRootOccurrences,

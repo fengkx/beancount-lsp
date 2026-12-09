@@ -249,4 +249,44 @@ describe('PriceMap correctness', () => {
 			.toBe('200');
 		expect(getPricesDeclarations).toHaveBeenCalledTimes(3);
 	});
+
+	it('refreshes getMostUsedCurrency after non-price transaction edits without invalidating the price graph', async () => {
+		const uri = 'file:///ledger.bean';
+		let aggregateVersion = 1;
+		let counts = new Map<string, number>([['USD', 5], ['CNY', 2]]);
+
+		const getPricesDeclarations = vi.fn(async () => [{
+			[SymbolKey.TYPE]: SymbolType.PRICE,
+			_uri: uri,
+			name: 'HOOL',
+			date: '2024-01-01',
+			priceAmount: '100',
+			priceCurrency: 'USD',
+			range: [0, 0, 0, 20],
+			kind: 1,
+		}]);
+
+		const symbolIndex = {
+			getAggregateMutationVersion: () => aggregateVersion,
+			getCommodityUsageCounts: vi.fn(async () => new Map(counts)),
+			getPricesDeclarations,
+		} as unknown as import('../../common/features/symbol-index').SymbolIndex;
+
+		const priceMap = new PriceMap(symbolIndex, {} as never, {} as never);
+		expect(await priceMap.getMostUsedCurrency(uri)).toBe('USD');
+		expect(getPricesDeclarations).toHaveBeenCalledTimes(1);
+
+		// Calling again without any SymbolIndex mutation hits cache
+		expect(await priceMap.getMostUsedCurrency(uri)).toBe('USD');
+		expect(symbolIndex.getCommodityUsageCounts).toHaveBeenCalledTimes(1);
+
+		// Simulate regular transaction edits changing dominant currency to CNY (no price change)
+		counts = new Map<string, number>([['USD', 5], ['CNY', 50]]);
+		aggregateVersion++;
+
+		expect(await priceMap.getMostUsedCurrency(uri)).toBe('CNY');
+		expect(symbolIndex.getCommodityUsageCounts).toHaveBeenCalledTimes(2);
+		// Price graph cache must remain untouched (no price declarations re-fetched)
+		expect(getPricesDeclarations).toHaveBeenCalledTimes(1);
+	});
 });

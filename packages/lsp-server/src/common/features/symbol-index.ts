@@ -285,6 +285,10 @@ export class SymbolIndex {
 		return this._scopePriceRevisions.get(scopeKey) ?? this._globalPriceRevision;
 	}
 
+	public getAggregateMutationVersion(): number {
+		return this._aggregateMutationVersion;
+	}
+
 	public hasPricesInFile(uri: string): boolean {
 		return this._fileSummaries.get(uri)?.hasPrices ?? false;
 	}
