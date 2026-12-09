@@ -9,7 +9,7 @@ import {
 import type Parser from 'web-tree-sitter';
 import { DocumentStore } from '../document-store';
 import { TreeDelta, Trees } from '../trees';
-import { getNodeInclusiveEndRow, getTopLevelNamedNodesInRowRange } from '../utils/top-level-nodes';
+import { getInclusiveEndRow, getNodeInclusiveEndRow, getTopLevelNamedNodesInRowRange } from '../utils/top-level-nodes';
 import { Feature } from './types';
 
 const logger = new Logger('FoldingRangeFeature');
@@ -29,10 +29,6 @@ const FOLDING_NODE_TYPES = new Set<string>([
 	'query',
 	'custom',
 ]);
-
-function rangeEndRowInclusive(r: FoldingRange): number {
-	return (r.endCharacter === 0 && r.endLine > r.startLine) ? r.endLine - 1 : r.endLine;
-}
 
 function collectFoldingFromNode(node: Parser.SyntaxNode, out: FoldingRange[]): void {
 	if (FOLDING_NODE_TYPES.has(node.type)) {
@@ -100,7 +96,7 @@ export class FoldingRangeFeature implements Feature {
 		let suffixStart = prevRanges.length;
 		for (let i = 0; i < prevRanges.length; i++) {
 			const r = prevRanges[i]!;
-			if (rangeEndRowInclusive(r) < delta.dirtyOldStartRow) {
+			if (getInclusiveEndRow(r.startLine, r.endLine, r.endCharacter) < delta.dirtyOldStartRow) {
 				result.push(r);
 			} else if (r.startLine > delta.dirtyOldEndRow) {
 				suffixStart = i;

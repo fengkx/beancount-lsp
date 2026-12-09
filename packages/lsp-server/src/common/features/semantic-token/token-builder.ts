@@ -21,30 +21,47 @@ export interface CompactAbsToken {
 	length: number;
 	typeIdx: number;
 	modifiers: number;
-	dropped?: boolean;
 }
 
 /**
- * Sort and deduplicate absolute semantic tokens (dropping `'string'` tokens that overlap
- * an exact same-range token of a more specific type), returning flat 5-tuples
+ * Sort and deduplicate absolute semantic tokens, returning flat 5-tuples
  * `[row, col, len, typeIdx, modifiers]`.
+ *
+ * When multiple captures cover the exact same `(row, column, length)` span:
+ * - Prefer a more specific token type over generic `'string'`
+ * - Merge modifier bitmasks when tokens share the winning type (e.g. `account` + `account.definition`)
  */
 export function sortAndPackAbsTokens(tokens: CompactAbsToken[]): number[] {
 	tokens.sort((a, b) => {
 		if (a.row !== b.row) return a.row - b.row;
 		if (a.column !== b.column) return a.column - b.column;
-		if (a.length === b.length) {
-			if (a.typeIdx === STRING_TYPE_INDEX) a.dropped = true;
-			if (b.typeIdx === STRING_TYPE_INDEX) b.dropped = true;
-		}
 		return a.length - b.length;
 	});
 
 	const packed: number[] = [];
-	for (let i = 0; i < tokens.length; i++) {
-		const t = tokens[i]!;
-		if (t.dropped) continue;
-		packed.push(t.row, t.column, t.length, t.typeIdx, t.modifiers);
+	let i = 0;
+	while (i < tokens.length) {
+		const first = tokens[i]!;
+		let winnerType = first.typeIdx;
+		let winnerMods = first.modifiers;
+		let j = i + 1;
+		while (
+			j < tokens.length
+			&& tokens[j]!.row === first.row
+			&& tokens[j]!.column === first.column
+			&& tokens[j]!.length === first.length
+		) {
+			const next = tokens[j]!;
+			if (winnerType === STRING_TYPE_INDEX && next.typeIdx !== STRING_TYPE_INDEX) {
+				winnerType = next.typeIdx;
+				winnerMods = next.modifiers;
+			} else if (next.typeIdx === winnerType) {
+				winnerMods |= next.modifiers;
+			}
+			j++;
+		}
+		packed.push(first.row, first.column, first.length, winnerType, winnerMods);
+		i = j;
 	}
 	return packed;
 }

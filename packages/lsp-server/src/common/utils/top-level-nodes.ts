@@ -36,11 +36,10 @@ export function getRecoverableTopLevelNodes(
 }
 
 /**
- * Returns the inclusive 0-based last line occupied by `node`.
+ * Converts a half-open `[start, end)` span into an inclusive 0-based end row.
  *
- * Tree-sitter uses half-open `[startPosition, endPosition)` spans, and top-level
- * directives typically include their trailing `\n`, placing `endPosition` at column 0
- * of the following line.
+ * Tree-sitter (and FoldingRange derived from it) often include a trailing `\n`,
+ * placing the exclusive end at column 0 of the following line.
  *
  * @example
  * // 1. Trailing newline included (rows 0..2 belong to the first transaction):
@@ -57,11 +56,17 @@ export function getRecoverableTopLevelNodes(
  * //
  * // 3. Zero-width node at line start (e.g. a `MISSING` recovery node):
  * //   start = { row: 2, column: 0 }, end = { row: 2, column: 0 } -> returns 2
- * //   (`end.row > start.row` prevents erroneously returning 1).
+ * //   (`endRow > startRow` prevents erroneously returning 1).
+ */
+export function getInclusiveEndRow(startRow: number, endRow: number, endColumn: number | undefined): number {
+	return endColumn === 0 && endRow > startRow ? endRow - 1 : endRow;
+}
+
+/**
+ * Returns the inclusive 0-based last line occupied by `node`.
  */
 export function getNodeInclusiveEndRow(node: Parser.SyntaxNode): number {
-	const end = node.endPosition;
-	return end.column === 0 && end.row > node.startPosition.row ? end.row - 1 : end.row;
+	return getInclusiveEndRow(node.startPosition.row, node.endPosition.row, node.endPosition.column);
 }
 
 function collectNamedNodesInRowRange(

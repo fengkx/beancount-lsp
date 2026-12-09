@@ -4,7 +4,7 @@ import { Disposable, Position } from 'vscode-languageserver';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import Parser from 'web-tree-sitter';
 import { DocumentStore, TextDocumentChange2 } from './document-store';
-import { expandRowRangeToTopLevelBounds } from './utils/top-level-nodes';
+import { expandRowRangeToTopLevelBounds, getInclusiveEndRow } from './utils/top-level-nodes';
 
 // Create a logger for the trees module
 const logger = new Logger('trees');
@@ -117,9 +117,7 @@ function mergeTreeChangedRanges(
 	for (let i = 0; i < changedRanges.length; i++) {
 		const range = changedRanges[i]!;
 		const rStart = range.startPosition.row;
-		const rEnd = range.endPosition.column === 0 && range.endPosition.row > rStart
-			? range.endPosition.row - 1
-			: range.endPosition.row;
+		const rEnd = getInclusiveEndRow(rStart, range.endPosition.row, range.endPosition.column);
 		span.dirtyNewStartRow = Math.min(span.dirtyNewStartRow, rStart);
 		span.dirtyNewEndRow = Math.max(span.dirtyNewEndRow, rEnd);
 	}
