@@ -13,7 +13,8 @@ export type PlaceholderKind = 'account' | 'tag' | 'link' | 'currency' | 'meta';
 
 const LOCAL_WINDOW_THRESHOLD_CHARS = 2048;
 const MAX_LOCAL_WINDOW_CHARS = 8192;
-const DIRECTIVE_START_LINE_RE = /^(?:\d{4}[-/]\d{2}[-/]\d{2}\b|option\b|plugin\b|include\b|pushtag\b|poptag\b|pushmeta\b|popmeta\b)/;
+const DIRECTIVE_START_LINE_RE =
+	/^(?:\d{4}[-/]\d{2}[-/]\d{2}\b|option\b|plugin\b|include\b|pushtag\b|poptag\b|pushmeta\b|popmeta\b|[*#]+[ \t])/;
 
 function findNamedAncestor(node: Parser.SyntaxNode | null, type: string): Parser.SyntaxNode | null {
 	let cur: Parser.SyntaxNode | null = node;
@@ -39,37 +40,54 @@ function findAstWindowBounds(
 	start: number,
 	end: number,
 ): LocalWindowBounds | null {
-	const childCount = root.childCount;
-	if (childCount === 0) return null;
+	let container = root;
 
-	// Binary search for the first top-level child with endIndex >= start
-	let lo = 0;
-	let hi = childCount;
-	while (lo < hi) {
-		const mid = (lo + hi) >>> 1;
-		const child = root.child(mid);
-		if (!child || child.endIndex < start) {
-			lo = mid + 1;
-		} else {
-			hi = mid;
+	while (true) {
+		const childCount = container.childCount;
+		if (childCount === 0) return null;
+
+		// Binary search for the first child with endIndex >= start
+		let lo = 0;
+		let hi = childCount;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			const child = container.child(mid);
+			if (!child || child.endIndex < start) {
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
 		}
+
+		// Descend into Org/Markdown `section` containers so large headed sections still
+		// isolate just the enclosing directive in O(log N).
+		const enclosing = lo < childCount ? container.child(lo) : null;
+		if (
+			enclosing
+			&& enclosing.type === 'section'
+			&& enclosing.startIndex <= start
+			&& enclosing.endIndex >= end
+		) {
+			container = enclosing;
+			continue;
+		}
+
+		const firstIdx = Math.max(0, Math.min(lo, childCount - 1) - 1);
+		let lastIdx = Math.min(childCount - 1, lo);
+		while (lastIdx + 1 < childCount) {
+			const nextChild = container.child(lastIdx + 1);
+			if (!nextChild || nextChild.startIndex > end) break;
+			lastIdx++;
+		}
+
+		const startNode = container.child(firstIdx);
+		const endNode = container.child(lastIdx);
+		if (!startNode || !endNode) return null;
+
+		const windowStart = Math.min(startNode.startIndex, start);
+		const windowEnd = Math.max(endNode.endIndex, end);
+		return windowEnd - windowStart <= MAX_LOCAL_WINDOW_CHARS ? { windowStart, windowEnd } : null;
 	}
-
-	const firstIdx = Math.max(0, Math.min(lo, childCount - 1) - 1);
-	let lastIdx = Math.min(childCount - 1, lo);
-	while (lastIdx + 1 < childCount) {
-		const nextChild = root.child(lastIdx + 1);
-		if (!nextChild || nextChild.startIndex > end) break;
-		lastIdx++;
-	}
-
-	const startNode = root.child(firstIdx);
-	const endNode = root.child(lastIdx);
-	if (!startNode || !endNode) return null;
-
-	const windowStart = Math.min(startNode.startIndex, start);
-	const windowEnd = Math.max(endNode.endIndex, end);
-	return windowEnd - windowStart <= MAX_LOCAL_WINDOW_CHARS ? { windowStart, windowEnd } : null;
 }
 
 /**

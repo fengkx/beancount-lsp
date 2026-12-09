@@ -65,6 +65,7 @@ import { SemanticTokenFeature } from '../../common/features/semantic-token';
 import { SourceSnapshotService } from '../../common/ledger/source-snapshot-service';
 import { Trees } from '../../common/trees';
 import { BeancountOptionsManager } from '../../common/utils/beancount-options';
+import { getRecoverableTopLevelNodes } from '../../common/utils/top-level-nodes';
 
 let parser: Parser;
 let language: Parser.Language;
@@ -292,7 +293,9 @@ describe('incremental semantic tokens, delta, and range equivalence', () => {
 		const feature = new SemanticTokenFeature(store as never, trees);
 
 		type FeatureInternal = {
-			provideSemanticToken(params: { textDocument: { uri: string } }): Promise<{ resultId?: string; data: number[] }>;
+			provideSemanticToken(
+				params: { textDocument: { uri: string } },
+			): Promise<{ resultId?: string; data: number[] }>;
 			provideSemanticTokenDelta(params: {
 				textDocument: { uri: string };
 				previousResultId: string;
@@ -610,5 +613,212 @@ describe('SourceSnapshotService incremental include graph cache', () => {
 		const s3 = service.snapshot;
 		expect(s3.includeGraph).not.toBe(s1.includeGraph);
 		expect(s3.reachableUris).toEqual(new Set([main, sub1, sub2]));
+	});
+});
+
+describe('Org/Markdown section container support', () => {
+	function generateSectionedLedger(txnCount: number): string {
+		const lines: string[] = [
+			'* Setup',
+			'option "operating_currency" "CNY"',
+			'include "accounts.bean"',
+			'2025-01-01 open Assets:Bank:Checking CNY',
+			'2025-01-01 open Expenses:Food CNY',
+			'2025-01-01 open Equity:Opening-Balances CNY',
+			'2025-01-02 pad Assets:Bank:Checking Equity:Opening-Balances',
+			'2025-01-03 balance Assets:Bank:Checking 1000.00 CNY',
+			'',
+			'* 2025 Ledger',
+			'** Q1 Transactions',
+		];
+		for (let i = 0; i < txnCount; i++) {
+			const month = String((i % 3) + 1).padStart(2, '0');
+			const day = String((i % 28) + 1).padStart(2, '0');
+			lines.push(`2025-${month}-${day} * "Merchant ${i}" "Item ${i}"`);
+			lines.push(`  Expenses:Food  ${(i + 1).toFixed(2)} CNY`);
+			lines.push(`  Assets:Bank:Checking  -${(i + 1).toFixed(2)} CNY`);
+			lines.push('');
+		}
+		lines.push('## Summary');
+		lines.push('2025-04-01 * "Calc"');
+		lines.push('  Expenses:Food  10 + 20 CNY');
+		lines.push('  Assets:Bank:Checking  -30 CNY');
+		lines.push('');
+		return lines.join('\n');
+	}
+
+	it('getRecoverableTopLevelNodes discovers directives nested inside Org/Markdown sections', () => {
+		const text = generateSectionedLedger(5);
+		const tree = parser.parse(text);
+
+		expect(getRecoverableTopLevelNodes(tree, 'option').length).toBe(1);
+		expect(getRecoverableTopLevelNodes(tree, 'include').length).toBe(1);
+		expect(getRecoverableTopLevelNodes(tree, 'open').length).toBe(3);
+		expect(getRecoverableTopLevelNodes(tree, 'pad').length).toBe(1);
+		expect(getRecoverableTopLevelNodes(tree, 'balance').length).toBe(1);
+		expect(getRecoverableTopLevelNodes(tree, 'transaction').length).toBe(6);
+
+		tree.delete();
+	});
+
+	it('keeps TreeDelta tight and preserves Folding/SemanticTokens/Diagnostics equivalence inside nested sections', async () => {
+		const uri = 'file:///sectioned-incremental.bean';
+		const initialText = generateSectionedLedger(60);
+		const store = createFakeDocumentStore(TextDocument.create(uri, 'beancount', 1, initialText));
+		const trees = new Trees(store as never);
+
+		const folding = new FoldingRangeFeature(store as never, trees);
+		type SemanticInternal = {
+			provideSemanticToken(
+				params: { textDocument: { uri: string } },
+			): Promise<{ resultId?: string; data: number[] }>;
+		};
+		type DiagInternals = {
+			computeLocalDiagnostics(
+				document: TextDocument,
+				token: CancellationToken,
+				config: { tolerance: number; warnOnIncompleteTransaction: boolean },
+			): Promise<Diagnostic[]>;
+		};
+		const semantic = new SemanticTokenFeature(store as never, trees) as unknown as SemanticInternal;
+		const diagConfig = { tolerance: 0.005, warnOnIncompleteTransaction: true };
+		const diagnostics = new DiagnosticsFeature(
+			store as never,
+			trees,
+			BeancountOptionsManager.getInstance(),
+			undefined,
+		) as unknown as DiagInternals;
+
+		// Warm all caches on initial version
+		const initialFold = await folding.provideFoldingRanges({ textDocument: { uri } });
+		const fullFoldTree = parser.parse(initialText);
+		const expectedInitialFold = mockState.foldingQuery!.captures(fullFoldTree.rootNode).map(c => ({
+			startLine: c.node.startPosition.row,
+			endLine: c.node.endPosition.row,
+			startCharacter: c.node.startPosition.column,
+			endCharacter: c.node.endPosition.column,
+			kind: 'folding',
+		}));
+		expect(initialFold).toEqual(expectedInitialFold);
+		fullFoldTree.delete();
+
+		await semantic.provideSemanticToken({ textDocument: { uri } });
+		expect(await diagnostics.computeLocalDiagnostics(store.doc, CancellationToken.None, diagConfig)).toHaveLength(
+			0,
+		);
+
+		// Edit a transaction deep inside `** Q1 Transactions` (creating an unbalanced txn + adding a line)
+		const lines = initialText.split('\n');
+		const midLine = lines.findIndex(l => l.includes('"Merchant 30"'));
+		expect(midLine).toBeGreaterThan(100);
+
+		store.applySingleEdit(
+			{ start: { line: midLine + 1, character: 0 }, end: { line: midLine + 1, character: 0 } },
+			'  Expenses:Food  1.00 CNY\n',
+		);
+
+		// Verify TreeDelta stayed localized to the edited transaction rather than expanding to the whole section
+		const delta = await trees.withParseTree(store.doc, tree => trees.getTreeDelta(tree));
+		expect(delta).toBeDefined();
+		expect(delta!.dirtyNewEndRow - delta!.dirtyNewStartRow).toBeLessThan(10);
+		expect(delta!.lineDelta).toBe(1);
+
+		// 1. Folding ranges equivalence
+		const incFold = await folding.provideFoldingRanges({ textDocument: { uri } });
+		const freshTree = parser.parse(store.doc.getText());
+		const expectedFold = mockState.foldingQuery!.captures(freshTree.rootNode).map(c => ({
+			startLine: c.node.startPosition.row,
+			endLine: c.node.endPosition.row,
+			startCharacter: c.node.startPosition.column,
+			endCharacter: c.node.endPosition.column,
+			kind: 'folding',
+		}));
+		expect(incFold).toEqual(expectedFold);
+		freshTree.delete();
+
+		// 2. Semantic tokens equivalence
+		const incTokens = await semantic.provideSemanticToken({ textDocument: { uri } });
+		const freshStore = createFakeDocumentStore(store.doc);
+		const freshTrees = new Trees(freshStore as never);
+		const freshSemantic = new SemanticTokenFeature(freshStore as never, freshTrees) as unknown as SemanticInternal;
+		const freshTokens = await freshSemantic.provideSemanticToken({ textDocument: { uri } });
+		expect(incTokens.data).toEqual(freshTokens.data);
+
+		// 3. Diagnostics equivalence
+		const incDiags = await diagnostics.computeLocalDiagnostics(store.doc, CancellationToken.None, diagConfig);
+		const freshDiagnostics = new DiagnosticsFeature(
+			freshStore as never,
+			freshTrees,
+			BeancountOptionsManager.getInstance(),
+			undefined,
+		) as unknown as DiagInternals;
+		const freshDiags = await freshDiagnostics.computeLocalDiagnostics(
+			store.doc,
+			CancellationToken.None,
+			diagConfig,
+		);
+		expect(sortDiagnostics(incDiags)).toEqual(sortDiagnostics(freshDiags));
+		expect(incDiags.some(d => typeof d.message === 'string' && d.message.includes('does not balance'))).toBe(true);
+
+		trees.dispose();
+		freshTrees.dispose();
+	});
+
+	it('CodeActionFeature finds normalize and expression actions inside nested sections', async () => {
+		const uri = 'file:///sectioned-actions.bean';
+		const text = generateSectionedLedger(10)
+			+ '2025-04-02 * "NormalizeMe"\n  Expenses:Food  10 CNY\n  Assets:Bank:Checking  -10.00 CNY\n';
+		const store = createFakeDocumentStore(TextDocument.create(uri, 'beancount', 1, text));
+		const trees = new Trees(store as never);
+		const feature = new CodeActionFeature(store as never, trees);
+
+		type CodeActionInternal = {
+			onCodeAction(params: {
+				textDocument: { uri: string };
+				range: { start: { line: number; character: number }; end: { line: number; character: number } };
+				context: { diagnostics: Diagnostic[] };
+			}): Promise<Array<{ title: string }>>;
+		};
+
+		const lines = text.split('\n');
+		const txnLine = lines.findIndex(l => l.includes('"NormalizeMe"'));
+		const normalizeActions = await (feature as unknown as CodeActionInternal).onCodeAction({
+			textDocument: { uri },
+			range: { start: { line: txnLine + 1, character: 2 }, end: { line: txnLine + 1, character: 10 } },
+			context: { diagnostics: [] },
+		});
+		expect(normalizeActions.some(a => a.title === 'Normalize amounts in transaction')).toBe(true);
+
+		const calcLine = lines.findIndex(l => l.includes('10 + 20'));
+		const calcCol = lines[calcLine]!.indexOf('10 + 20');
+		const calcActions = await (feature as unknown as CodeActionInternal).onCodeAction({
+			textDocument: { uri },
+			range: { start: { line: calcLine, character: calcCol }, end: { line: calcLine, character: calcCol + 7 } },
+			context: { diagnostics: [] },
+		});
+		expect(calcActions.some(a => a.title.includes('Calculate expression: 10 + 20 -> 30'))).toBe(true);
+
+		trees.dispose();
+	});
+
+	it('completion fallback extracts a local AST window inside a large Org section', async () => {
+		const text = generateSectionedLedger(80) + '2025-05-01 * "Incomplete"\n  Exp';
+		expect(text.length).toBeGreaterThan(4000);
+		const document = TextDocument.create('file:///sectioned-completion.bean', 'beancount', 1, text);
+		const sourceTree = parser.parse(text);
+		const position = document.positionAt(text.length);
+		const logger = { debug: vi.fn() };
+
+		const result = await reparseWithPlaceholder(
+			logger,
+			document,
+			position,
+			'Assets:Bank',
+			'account',
+			['posting'],
+			sourceTree,
+		);
+		expect(result?.ancestorTypes.has('posting')).toBe(true);
+		sourceTree.delete();
 	});
 });

@@ -69,7 +69,7 @@ file: $ =>
 	),
 ```
 
-- **TopLevel（顶层）**：指 `root`（`file`）的**直接子节点**，不包含嵌套在其内部的子节点（例如 `transaction` 里的 `posting`，或 `section` 里的指令）。
+- **TopLevel（顶层）**：指 `root`（`file`）的直接子节点，不包含嵌套在指令内部的子节点（例如 `transaction` 里的 `posting`）。对于 Org-mode/Markdown 标题形成的 `section` 容器（可嵌套 `subsection`），`getRecoverableTopLevelNodes`、`getTopLevelNamedNodesInRowRange`、`expandRowRangeToTopLevelBounds` 均会透明向下递归，保证大节内依然享受 O(log N) 定位与增量 `TreeDelta`。
 - **Named（命名节点）**：tree-sitter 中 `root.child(i)` 包含空行换行符 `\n`（来自 `_nl`）等匿名 token；`root.namedChild(i)` 会跳过匿名 token，只保留有语法规则名的节点（`transaction`、`open`、`balance`、`section`、`comment`、`ERROR` 等）。
 
 ### 3.2 `getNodeInclusiveEndRow`

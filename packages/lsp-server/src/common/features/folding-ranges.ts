@@ -47,7 +47,7 @@ function collectFoldingFromNode(node: Parser.SyntaxNode, out: FoldingRange[]): v
 		);
 		return;
 	}
-	if (node.type === 'ERROR') {
+	if (node.type === 'section' || node.type === 'ERROR') {
 		for (let i = 0; i < node.namedChildCount; i++) {
 			const child = node.namedChild(i);
 			if (child) collectFoldingFromNode(child, out);
@@ -109,8 +109,12 @@ export class FoldingRangeFeature implements Feature {
 		}
 
 		// 2. Collect dirty ranges from newTree using shared binary search over top-level children
-		for (const node of getTopLevelNamedNodesInRowRange(tree.rootNode, delta.dirtyNewStartRow, delta.dirtyNewEndRow)) {
-			if (node.startPosition.row >= delta.dirtyNewStartRow && getNodeInclusiveEndRow(node) <= delta.dirtyNewEndRow) {
+		for (
+			const node of getTopLevelNamedNodesInRowRange(tree.rootNode, delta.dirtyNewStartRow, delta.dirtyNewEndRow)
+		) {
+			if (
+				node.startPosition.row >= delta.dirtyNewStartRow && getNodeInclusiveEndRow(node) <= delta.dirtyNewEndRow
+			) {
 				collectFoldingFromNode(node, result);
 			}
 		}

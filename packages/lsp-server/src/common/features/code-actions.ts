@@ -285,7 +285,7 @@ export class CodeActionFeature implements Feature {
 					targetTxn = candidate;
 					break;
 				}
-			} else if (candidate.type === 'ERROR') {
+			} else if (candidate.type === 'ERROR' || candidate.type === 'section') {
 				const txns = candidate.descendantsOfType('transaction', startPos, endPos);
 				const found = txns.find(t =>
 					t.startPosition.row <= range.end.line && t.endPosition.row >= range.start.line

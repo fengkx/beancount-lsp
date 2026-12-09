@@ -12,10 +12,9 @@ function buildNodesByType(tree: Parser.Tree): NodesByType {
 		if (nodes) nodes.push(node);
 		else nodesByType.set(node.type, [node]);
 
-		// Complete directives are direct children of the file. Tree-sitter queries
-		// can also find recovered directives nested below ERROR nodes, so only walk
-		// that exceptional path.
-		if (node.type === 'ERROR') {
+		// Directives can be nested inside `section` (Org-mode/Markdown headings, which may nest)
+		// or recovered beneath `ERROR` nodes, so recurse into both containers.
+		if (node.type === 'section' || node.type === 'ERROR') {
 			for (const child of node.namedChildren) add(child);
 		}
 	}
@@ -65,23 +64,20 @@ export function getNodeInclusiveEndRow(node: Parser.SyntaxNode): number {
 	return end.column === 0 && end.row > node.startPosition.row ? end.row - 1 : end.row;
 }
 
-/**
- * Returns top-level named children of `root` whose inclusive row span overlaps `[startRow, endRow]`.
- * Uses binary search over `root.namedChild(i)` in O(log N + K).
- */
-export function getTopLevelNamedNodesInRowRange(
-	root: Parser.SyntaxNode,
+function collectNamedNodesInRowRange(
+	container: Parser.SyntaxNode,
 	startRow: number,
 	endRow: number,
-): Parser.SyntaxNode[] {
-	const count = root.namedChildCount;
-	if (count === 0 || startRow > endRow) return [];
+	out: Parser.SyntaxNode[],
+): void {
+	const count = container.namedChildCount;
+	if (count === 0 || startRow > endRow) return;
 
 	let lo = 0;
 	let hi = count;
 	while (lo < hi) {
 		const mid = (lo + hi) >>> 1;
-		const node = root.namedChild(mid)!;
+		const node = container.namedChild(mid)!;
 		if (getNodeInclusiveEndRow(node) < startRow) {
 			lo = mid + 1;
 		} else {
@@ -89,18 +85,36 @@ export function getTopLevelNamedNodesInRowRange(
 		}
 	}
 
-	const overlapping: Parser.SyntaxNode[] = [];
 	for (let i = lo; i < count; i++) {
-		const node = root.namedChild(i)!;
+		const node = container.namedChild(i)!;
 		if (node.startPosition.row > endRow) break;
-		overlapping.push(node);
+		if (node.type === 'section') {
+			collectNamedNodesInRowRange(node, startRow, endRow, out);
+		} else {
+			out.push(node);
+		}
 	}
+}
+
+/**
+ * Returns top-level named children of `root` (descending transparently into Org/Markdown
+ * `section` containers) whose inclusive row span overlaps `[startRow, endRow]`.
+ * Uses binary search over `namedChild(i)` in O(log N + K).
+ */
+export function getTopLevelNamedNodesInRowRange(
+	root: Parser.SyntaxNode,
+	startRow: number,
+	endRow: number,
+): Parser.SyntaxNode[] {
+	const overlapping: Parser.SyntaxNode[] = [];
+	collectNamedNodesInRowRange(root, startRow, endRow, overlapping);
 	return overlapping;
 }
 
 /**
- * Expands an inclusive row interval `[startRow, endRow]` so that no direct child of `root`
- * straddles either boundary. Uses binary search over `root.child(i)` in O(log N).
+ * Expands an inclusive row interval `[startRow, endRow]` so that no directive child of `root`
+ * (descending transparently into Org/Markdown `section` containers) straddles either boundary.
+ * Uses binary search over `child(i)` in O(log N).
  */
 export function expandRowRangeToTopLevelBounds(
 	root: Parser.SyntaxNode,
@@ -108,7 +122,7 @@ export function expandRowRangeToTopLevelBounds(
 	endRow: number,
 ): { startRow: number; endRow: number } {
 	const childCount = root.childCount;
-	if (childCount === 0) return { startRow, endRow };
+	if (childCount === 0 || startRow > endRow) return { startRow, endRow };
 
 	let expandedStart = startRow;
 	let expandedEnd = endRow;
@@ -129,8 +143,18 @@ export function expandRowRangeToTopLevelBounds(
 	if (lo < childCount) {
 		const first = root.child(lo);
 		if (first && first.startPosition.row <= expandedEnd) {
-			expandedStart = Math.min(expandedStart, first.startPosition.row);
-			expandedEnd = Math.max(expandedEnd, getNodeInclusiveEndRow(first));
+			if (first.type === 'section') {
+				const inner = expandRowRangeToTopLevelBounds(
+					first,
+					expandedStart,
+					Math.min(expandedEnd, getNodeInclusiveEndRow(first)),
+				);
+				expandedStart = Math.min(expandedStart, inner.startRow);
+				expandedEnd = Math.max(expandedEnd, inner.endRow);
+			} else {
+				expandedStart = Math.min(expandedStart, first.startPosition.row);
+				expandedEnd = Math.max(expandedEnd, getNodeInclusiveEndRow(first));
+			}
 		}
 	}
 
@@ -151,8 +175,18 @@ export function expandRowRangeToTopLevelBounds(
 	if (lastIdx >= 0) {
 		const last = root.child(lastIdx);
 		if (last && getNodeInclusiveEndRow(last) >= expandedStart) {
-			expandedStart = Math.min(expandedStart, last.startPosition.row);
-			expandedEnd = Math.max(expandedEnd, getNodeInclusiveEndRow(last));
+			if (last.type === 'section') {
+				const inner = expandRowRangeToTopLevelBounds(
+					last,
+					Math.max(expandedStart, last.startPosition.row),
+					expandedEnd,
+				);
+				expandedStart = Math.min(expandedStart, inner.startRow);
+				expandedEnd = Math.max(expandedEnd, inner.endRow);
+			} else {
+				expandedStart = Math.min(expandedStart, last.startPosition.row);
+				expandedEnd = Math.max(expandedEnd, getNodeInclusiveEndRow(last));
+			}
 		}
 	}
 
