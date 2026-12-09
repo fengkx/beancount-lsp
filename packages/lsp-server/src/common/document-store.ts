@@ -13,6 +13,7 @@ import {
 } from 'vscode-languageserver';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { URI, Utils as UriUtils } from 'vscode-uri';
+import type Parser from 'web-tree-sitter';
 
 export interface TextDocumentChange2 {
 	document: TextDocument;
@@ -24,6 +25,11 @@ export interface TextDocumentChange2 {
 		rangeLength: number;
 		text: string;
 	}[];
+	/**
+	 * Precomputed sequential tree-sitter edits when all changes in the notification
+	 * are incremental (supports both single-change and multi-change edits).
+	 */
+	sequentialEdits?: Parser.Edit[];
 }
 
 export interface AdaptiveDebounceOptions {
@@ -54,24 +60,45 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 			create: TextDocument.create,
 			update: (doc, changes, version) => {
 				const event: TextDocumentChange2 = { document: doc, fullContent: false, changes: [] };
-				const result = TextDocument.update(doc, changes, version);
-				event.document = result;
+				const sequentialEdits: Parser.Edit[] = [];
+				let currentDoc = doc;
+
 				for (const change of changes) {
 					if (!TextDocumentContentChangeEvent.isIncremental(change)) {
 						event.fullContent = true;
 						break;
 					}
-					const rangeOffset = doc.offsetAt(change.range.start);
+					const rangeOffset = currentDoc.offsetAt(change.range.start);
+					const rangeLength = change.rangeLength
+						?? currentDoc.offsetAt(change.range.end) - rangeOffset;
+					const nextDoc = TextDocument.update(currentDoc, [change], version);
+					const newEndPos = nextDoc.positionAt(rangeOffset + change.text.length);
 					event.changes.push({
 						text: change.text,
 						range: change.range,
 						rangeOffset,
-						rangeLength: change.rangeLength ?? doc.offsetAt(change.range.end) - rangeOffset,
+						rangeLength,
 					});
+					sequentialEdits.push({
+						startPosition: { row: change.range.start.line, column: change.range.start.character },
+						oldEndPosition: { row: change.range.end.line, column: change.range.end.character },
+						newEndPosition: { row: newEndPos.line, column: newEndPos.character },
+						startIndex: rangeOffset,
+						oldEndIndex: rangeOffset + rangeLength,
+						newEndIndex: rangeOffset + change.text.length,
+					});
+					currentDoc = nextDoc;
 				}
+
+				if (event.fullContent || changes.length === 0) {
+					currentDoc = TextDocument.update(doc, changes, version);
+				} else {
+					event.sequentialEdits = sequentialEdits;
+				}
+				event.document = currentDoc;
 				this._onDidChangeContent2.fire(event);
 
-				return result;
+				return currentDoc;
 			},
 		});
 		this.listen(_connection);

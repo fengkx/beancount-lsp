@@ -11,8 +11,8 @@ import { TextDocument } from 'vscode-languageserver-textdocument';
 import { URI } from 'vscode-uri';
 import { asLspRange } from '../common';
 import { DocumentStore } from '../document-store';
-import { Trees } from '../trees';
-import { findAllTransactions } from '../utils/ast-utils';
+import { TreeDelta, Trees } from '../trees';
+import { findAllTransactions, findTransactionsIntersectingRange, type Transaction } from '../utils/ast-utils';
 import {
 	checkTransactionBalance,
 	hasBothCostAndPrice,
@@ -48,6 +48,105 @@ const ROOT_OPTION_NAMES = [
 const DEFAULT_ROOT_NAMES = new Set(['Assets', 'Liabilities', 'Equity', 'Income', 'Expenses']);
 const INVALID_ACCOUNT_NAME_RE = /^Invalid account name:\s*(.+)$/;
 const INVALID_UNKNOWN_ACCOUNT_RE = /^Invalid reference to unknown account ['"](.+?)['"]$/;
+const BALANCE_HEAD_RE = /^\s*\d{4}-\d{2}-\d{2}\s+balance\b/;
+const YIELD_BUDGET_MS = 12;
+
+const DEFAULT_TOLERANCE_CACHE = new Map<number, Big>([[0, new Big(0)]]);
+function getDefaultToleranceForPrecision(precision: number): Big {
+	let cached = DEFAULT_TOLERANCE_CACHE.get(precision);
+	if (!cached) {
+		cached = new Big(0.5).mul(new Big(10).pow(-precision));
+		DEFAULT_TOLERANCE_CACHE.set(precision, cached);
+	}
+	return cached;
+}
+
+interface InvalidAccountRootOccurrence {
+	line: number;
+	character: number;
+	accountName: string;
+	diagnostic: Diagnostic;
+}
+
+const MAX_INCOMPLETE_BALANCE_SCAN_LINES = 10000;
+
+interface IncrementalLocalDiagnosticsState {
+	treeId: number;
+	configKey: string;
+	optionsRevision: number;
+	scannedIncompleteBalance: boolean;
+	txnDiagnostics: Diagnostic[];
+	balanceDiagnostics: Diagnostic[];
+	invalidRootOccurrences: InvalidAccountRootOccurrence[];
+}
+
+function shiftDiagnosticLines(diag: Diagnostic, lineDelta: number): Diagnostic {
+	if (lineDelta === 0) return diag;
+	return {
+		...diag,
+		range: {
+			start: { line: diag.range.start.line + lineDelta, character: diag.range.start.character },
+			end: { line: diag.range.end.line + lineDelta, character: diag.range.end.character },
+		},
+	};
+}
+
+function spliceLineDiagnostics(
+	previous: readonly Diagnostic[],
+	dirtyOldStartRow: number,
+	dirtyOldEndRow: number,
+	lineDelta: number,
+	replacement: readonly Diagnostic[],
+): Diagnostic[] {
+	const result: Diagnostic[] = [];
+	for (let i = 0; i < previous.length; i++) {
+		const diag = previous[i]!;
+		const line = diag.range.start.line;
+		if (line < dirtyOldStartRow) {
+			result.push(diag);
+		} else if (line > dirtyOldEndRow) {
+			result.push(shiftDiagnosticLines(diag, lineDelta));
+		}
+	}
+	for (let i = 0; i < replacement.length; i++) {
+		result.push(replacement[i]!);
+	}
+	result.sort((a, b) =>
+		a.range.start.line - b.range.start.line
+		|| a.range.start.character - b.range.start.character
+	);
+	return result;
+}
+
+function spliceInvalidAccountRootOccurrences(
+	prevOccurrences: readonly InvalidAccountRootOccurrence[],
+	dirtyOccurrences: readonly InvalidAccountRootOccurrence[],
+	delta: TreeDelta,
+): InvalidAccountRootOccurrence[] {
+	if (prevOccurrences.length === 0 && dirtyOccurrences.length === 0) {
+		return [];
+	}
+
+	const merged: InvalidAccountRootOccurrence[] = [];
+	for (let i = 0; i < prevOccurrences.length; i++) {
+		const occ = prevOccurrences[i]!;
+		if (occ.line < delta.dirtyOldStartRow) {
+			merged.push(occ);
+		} else if (occ.line > delta.dirtyOldEndRow) {
+			merged.push({
+				line: occ.line + delta.lineDelta,
+				character: occ.character,
+				accountName: occ.accountName,
+				diagnostic: shiftDiagnosticLines(occ.diagnostic, delta.lineDelta),
+			});
+		}
+	}
+	for (let i = 0; i < dirtyOccurrences.length; i++) {
+		merged.push(dirtyOccurrences[i]!);
+	}
+	merged.sort((a, b) => a.line - b.line || a.character - b.character);
+	return merged;
+}
 
 function hasNonAscii(text: string): boolean {
 	for (let i = 0; i < text.length; i++) {
@@ -152,6 +251,7 @@ export class DiagnosticsFeature implements Feature {
 		string,
 		{ version: number; configKey: string; optionsRevision: number; diagnostics: Diagnostic[] }
 	>();
+	private readonly incrementalStateByUri = new Map<string, IncrementalLocalDiagnosticsState>();
 	private optionsRevision = 0;
 	private connection: Connection | undefined;
 	private hasShownBrowserCustomRootParityWarning = false;
@@ -179,6 +279,7 @@ export class DiagnosticsFeature implements Feature {
 		globalEventBus.on(GlobalEvents.ConfigurationChanged, async () => {
 			this.configCache.clear();
 			this.localDiagnosticsCache.clear();
+			this.incrementalStateByUri.clear();
 			// Re-validate all open documents with new configuration
 			await this.validateAllDocuments(connection);
 		});
@@ -187,12 +288,14 @@ export class DiagnosticsFeature implements Feature {
 			if (DiagnosticsFeature.REVALIDATE_ON_OPTION_CHANGE.has(e.name)) {
 				this.optionsRevision += 1;
 				this.localDiagnosticsCache.clear();
+				this.incrementalStateByUri.clear();
 				await this.validateAllDocuments(connection);
 			}
 		});
 
 		this.documents.onDidClose?.(event => {
 			this.localDiagnosticsCache.delete(event.document.uri);
+			this.incrementalStateByUri.delete(event.document.uri);
 		});
 
 		// Fetch the configuration initially
@@ -460,6 +563,92 @@ export class DiagnosticsFeature implements Feature {
 		return mergedDiagnostics;
 	}
 
+	private async computeIncrementalLocalDiagnostics(
+		document: TextDocument,
+		tree: import('web-tree-sitter').Tree,
+		treeId: number,
+		configKey: string,
+		hasError: boolean,
+		prevState: IncrementalLocalDiagnosticsState,
+		delta: TreeDelta,
+		token: CancellationToken,
+		config: DiagnosticsConfig,
+	): Promise<Diagnostic[]> {
+		const dirtyRange = {
+			start: { line: delta.dirtyNewStartRow, character: 0 },
+			end: { line: delta.dirtyNewEndRow, character: Number.MAX_SAFE_INTEGER },
+		};
+		const dirtyTransactions = await findTransactionsIntersectingRange(tree, document, dirtyRange);
+		this.throwIfCancelled(token);
+
+		const dirtyTxnDiags = await this.validateTransactions(
+			dirtyTransactions.filter(
+				t => t.headerRange.start.line >= delta.dirtyNewStartRow
+					&& t.headerRange.start.line <= delta.dirtyNewEndRow,
+			),
+			document,
+			token,
+			config,
+		);
+		const txnDiagnostics = spliceLineDiagnostics(
+			prevState.txnDiagnostics,
+			delta.dirtyOldStartRow,
+			delta.dirtyOldEndRow,
+			delta.lineDelta,
+			dirtyTxnDiags,
+		);
+
+		const shouldScanIncompleteBalance = document.lineCount <= MAX_INCOMPLETE_BALANCE_SCAN_LINES && hasError;
+		let balanceDiagnostics: Diagnostic[];
+		if (!shouldScanIncompleteBalance) {
+			balanceDiagnostics = [];
+		} else if (prevState.scannedIncompleteBalance) {
+			const dirtyBalanceDiags = this.scanIncompleteBalanceLines(
+				document,
+				delta.dirtyNewStartRow,
+				Math.min(document.lineCount - 1, delta.dirtyNewEndRow),
+			);
+			balanceDiagnostics = spliceLineDiagnostics(
+				prevState.balanceDiagnostics,
+				delta.dirtyOldStartRow,
+				delta.dirtyOldEndRow,
+				delta.lineDelta,
+				dirtyBalanceDiags,
+			);
+		} else {
+			balanceDiagnostics = this.scanIncompleteBalanceLines(document, 0, document.lineCount - 1);
+		}
+
+		const dirtyRootOccurrences = this.collectInvalidAccountRootsInRange(
+			tree,
+			token,
+			document.uri,
+			delta.dirtyNewStartRow,
+			delta.dirtyNewEndRow,
+		);
+		const invalidRootOccurrences = spliceInvalidAccountRootOccurrences(
+			prevState.invalidRootOccurrences,
+			dirtyRootOccurrences,
+			delta,
+		);
+
+		this.incrementalStateByUri.set(document.uri, {
+			treeId,
+			configKey,
+			optionsRevision: this.optionsRevision,
+			scannedIncompleteBalance: shouldScanIncompleteBalance,
+			txnDiagnostics,
+			balanceDiagnostics,
+			invalidRootOccurrences,
+		});
+
+		return [
+			...txnDiagnostics,
+			...balanceDiagnostics,
+			...this.dedupInvalidAccountRootOccurrences(invalidRootOccurrences),
+		];
+	}
+
 	private async computeLocalDiagnostics(
 		document: TextDocument,
 		token: CancellationToken,
@@ -474,116 +663,182 @@ export class DiagnosticsFeature implements Feature {
 		try {
 			this.throwIfCancelled(token);
 
-			const diagnostics: Diagnostic[] = [];
+			const configKey = `${config.tolerance}:${config.warnOnIncompleteTransaction ? '1' : '0'}`;
+			const treeId = this.trees.getTreeId?.(tree);
+			const delta = this.trees.getTreeDelta?.(tree);
+			const prevState = this.incrementalStateByUri.get(document.uri);
+			const hasError = tree.rootNode.hasError();
 
-			// Find all transactions in the document
+			const canRunIncrementally = prevState
+				&& treeId !== undefined
+				&& delta
+				&& prevState.treeId === delta.previousTreeId
+				&& prevState.configKey === configKey
+				&& prevState.optionsRevision === this.optionsRevision;
+
+			if (canRunIncrementally) {
+				return await this.computeIncrementalLocalDiagnostics(
+					document,
+					tree,
+					treeId,
+					configKey,
+					hasError,
+					prevState,
+					delta,
+					token,
+					config,
+				);
+			}
+
+			// Full path
 			const transactions = await findAllTransactions(tree, document);
 			this.throwIfCancelled(token);
 
-			// Check each transaction for balance - with chunking for performance
-			const CHUNK_SIZE = 50; // Process transactions in chunks to avoid blocking UI
-			for (let i = 0; i < transactions.length; i += CHUNK_SIZE) {
-				this.throwIfCancelled(token);
-				const chunk = transactions.slice(i, i + CHUNK_SIZE);
-
-				for (const transaction of chunk) {
-					this.throwIfCancelled(token);
-					// Check for pending transactions (marked with '!')
-					if (transaction.flag === '!' && config.warnOnIncompleteTransaction) {
-						diagnostics.push({
-							severity: DiagnosticSeverity.Warning,
-							range: transaction.headerRange,
-							code: FLAGGED_TRANSACTION,
-							message: `transaction flagged with "!": ${document.getText(transaction.headerRange)}`,
-							source: DIAGNOSTIC_SOURCE_LOCAL,
-						});
-					}
-
-					// Skip transactions with only one posting having no amount
-					// (Beancount will auto-compute this)
-					if (hasOnlyOneIncompleteAmount(transaction.postings)) {
-						continue;
-					}
-
-					// Check for both cost and price on the same posting (which is not allowed)
-					if (hasBothCostAndPrice(transaction.postings)) {
-						// TODO: We are currently not supporting this
-						continue;
-					}
-
-					// Check for empty cost
-					if (hasEmptyCost(transaction.postings)) {
-						// TODO: We are currently not supporting this
-						continue;
-					}
-
-					// Check transaction balance
-					const tolerance = this.getTolerance(transaction.postings, document.uri);
-					const result = checkTransactionBalance(transaction.postings, tolerance);
-					if (!result.isBalanced) {
-						const imbalanceMessages: string[] = [];
-
-						for (const imbalance of result.imbalances) {
-							const precision = imbalance.tolerance.toString().split('.')?.[1]?.length
-								?? Math.max(2, imbalance.difference.abs().toFixed().replace(/^0+\.?/, '').length);
-							const amount = imbalance.difference.toFixed(precision) || '0';
-							const currency = imbalance.currency || '';
-							imbalanceMessages.push(`${amount} ${currency}`);
-						}
-
-						diagnostics.push({
-							severity: DiagnosticSeverity.Error,
-							range: transaction.headerRange,
-							code: UNBALANCED_TRANSACTION,
-							message: `Transaction does not balance: ${imbalanceMessages.join(', ')}`,
-							source: DIAGNOSTIC_SOURCE_LOCAL,
-						});
-					}
-				}
-
-				// If there are more chunks to process, yield to the event loop
-				if (i + CHUNK_SIZE < transactions.length) {
-					await new Promise(resolve => setTimeout(resolve, 0));
-				}
-			}
-			this.throwIfCancelled(token);
-			if (document.lineCount <= 10000 && tree.rootNode.hasError()) {
-				// Skip the diagnostics tip if the document is too large to avoid performance issues
-				// But there is still code action to fix the incomplete balance lines
-
-				// Detect incomplete balance directives to offer quick fixes with a visible squiggle
-				// Heuristic: a line starts with DATE, contains 'balance' and an account,
-				// but lacks a "<number> <CURRENCY>" pair after the account.
-				const text = document.getText();
-				const lines = text.split(/\r?\n/);
-				const balanceHeadRe = /^\s*\d{4}-\d{2}-\d{2}\s+balance\b/;
-
-				for (let line = 0; line < lines.length; line++) {
-					const lineText = lines[line]!;
-					if (!balanceHeadRe.test(lineText)) continue;
-					if (this.balanceLineHasAmountAndCurrency(lineText)) continue;
-
-					diagnostics.push({
-						severity: DiagnosticSeverity.Information,
-						range: {
-							start: { line, character: 0 },
-							end: { line, character: Math.max(0, lineText.length) },
-						},
-						message: 'Balance line incomplete: quick fix can complete current account balance',
-						source: DIAGNOSTIC_SOURCE_LOCAL,
-						code: 'balance-missing-amount',
-					});
-				}
-			}
-
-			// Validate account root names
-			await this.validateAccountRoots(tree, diagnostics, token, document.uri);
+			const txnDiagnostics = await this.validateTransactions(transactions, document, token, config);
 			this.throwIfCancelled(token);
 
-			return diagnostics;
+			const shouldScanIncompleteBalance = document.lineCount <= MAX_INCOMPLETE_BALANCE_SCAN_LINES && hasError;
+			const balanceDiagnostics = shouldScanIncompleteBalance
+				? this.scanIncompleteBalanceLines(document, 0, document.lineCount - 1)
+				: [];
+
+			const invalidRootOccurrences = this.collectInvalidAccountRoots(tree, token, document.uri);
+			this.throwIfCancelled(token);
+
+			if (treeId !== undefined) {
+				this.incrementalStateByUri.set(document.uri, {
+					treeId,
+					configKey,
+					optionsRevision: this.optionsRevision,
+					scannedIncompleteBalance: shouldScanIncompleteBalance,
+					txnDiagnostics,
+					balanceDiagnostics,
+					invalidRootOccurrences,
+				});
+			}
+
+			return [
+				...txnDiagnostics,
+				...balanceDiagnostics,
+				...this.dedupInvalidAccountRootOccurrences(invalidRootOccurrences),
+			];
 		} finally {
 			lease.dispose();
 		}
+	}
+
+	private async validateTransactions(
+		transactions: readonly Transaction[],
+		document: TextDocument,
+		token: CancellationToken,
+		config: DiagnosticsConfig,
+	): Promise<Diagnostic[]> {
+		const diagnostics: Diagnostic[] = [];
+		let sliceStart = performance.now();
+
+		for (let i = 0; i < transactions.length; i++) {
+			if ((i & 31) === 0) {
+				this.throwIfCancelled(token);
+				if (i > 0 && performance.now() - sliceStart >= YIELD_BUDGET_MS) {
+					await new Promise(resolve => setTimeout(resolve, 0));
+					this.throwIfCancelled(token);
+					sliceStart = performance.now();
+				}
+			}
+
+			const transaction = transactions[i]!;
+			// Check for pending transactions (marked with '!')
+			if (transaction.flag === '!' && config.warnOnIncompleteTransaction) {
+				diagnostics.push({
+					severity: DiagnosticSeverity.Warning,
+					range: transaction.headerRange,
+					code: FLAGGED_TRANSACTION,
+					message: `transaction flagged with "!": ${document.getText(transaction.headerRange)}`,
+					source: DIAGNOSTIC_SOURCE_LOCAL,
+				});
+			}
+
+			// Skip transactions with only one posting having no amount
+			// (Beancount will auto-compute this)
+			if (hasOnlyOneIncompleteAmount(transaction.postings)) {
+				continue;
+			}
+
+			// Check for both cost and price on the same posting (which is not allowed)
+			if (hasBothCostAndPrice(transaction.postings)) {
+				continue;
+			}
+
+			// Check for empty cost
+			if (hasEmptyCost(transaction.postings)) {
+				continue;
+			}
+
+			// Check transaction balance
+			const tolerance = this.getTolerance(transaction.postings, document.uri);
+			const result = checkTransactionBalance(transaction.postings, tolerance);
+			if (!result.isBalanced) {
+				const imbalanceMessages: string[] = [];
+
+				for (const imbalance of result.imbalances) {
+					const precision = imbalance.tolerance.toString().split('.')?.[1]?.length
+						?? Math.max(2, imbalance.difference.abs().toFixed().replace(/^0+\.?/, '').length);
+					const amount = imbalance.difference.toFixed(precision) || '0';
+					const currency = imbalance.currency || '';
+					imbalanceMessages.push(`${amount} ${currency}`);
+				}
+
+				diagnostics.push({
+					severity: DiagnosticSeverity.Error,
+					range: transaction.headerRange,
+					code: UNBALANCED_TRANSACTION,
+					message: `Transaction does not balance: ${imbalanceMessages.join(', ')}`,
+					source: DIAGNOSTIC_SOURCE_LOCAL,
+				});
+			}
+		}
+
+		return diagnostics;
+	}
+
+	private scanIncompleteBalanceLines(
+		document: TextDocument,
+		startLine: number,
+		endLine: number,
+	): Diagnostic[] {
+		const diagnostics: Diagnostic[] = [];
+		if (startLine > endLine || document.lineCount === 0) {
+			return diagnostics;
+		}
+		const clampedStart = Math.max(0, startLine);
+		const clampedEnd = Math.min(document.lineCount - 1, endLine);
+		const rangeText = clampedStart === 0 && clampedEnd === document.lineCount - 1
+			? document.getText()
+			: document.getText({
+				start: { line: clampedStart, character: 0 },
+				end: { line: clampedEnd, character: Number.MAX_SAFE_INTEGER },
+			});
+		const lines = rangeText.split(/\r?\n/);
+
+		for (let i = 0; i < lines.length; i++) {
+			const lineText = lines[i]!;
+			if (!lineText.includes('balance') || !BALANCE_HEAD_RE.test(lineText)) continue;
+			if (this.balanceLineHasAmountAndCurrency(lineText)) continue;
+
+			const line = clampedStart + i;
+			diagnostics.push({
+				severity: DiagnosticSeverity.Information,
+				range: {
+					start: { line, character: 0 },
+					end: { line, character: Math.max(0, lineText.length) },
+				},
+				message: 'Balance line incomplete: quick fix can complete current account balance',
+				source: DIAGNOSTIC_SOURCE_LOCAL,
+				code: 'balance-missing-amount',
+			});
+		}
+
+		return diagnostics;
 	}
 
 	private balanceLineHasAmountAndCurrency(lineText: string): boolean {
@@ -777,18 +1032,9 @@ export class DiagnosticsFeature implements Feature {
 			}
 		}
 
-		// Calculate tolerance for each currency
+		// Calculate tolerance for each currency using cached Big constants
 		for (const [currency, precision] of Object.entries(currencyPrecisions)) {
-			// Skip if the coarsest precision is 0 (integer) - no tolerance is inferred
-			if (precision === 0) {
-				tolerances[currency] = new Big(0);
-				continue;
-			}
-
-			// Tolerance = 0.5 * (10^(-precision))
-			// Example: precision 2 currency (like USD 12.34), tolerance = 0.5 * 0.01 = 0.005
-			const tolerance = new Big(0.5).mul(new Big(10).pow(-precision));
-			tolerances[currency] = tolerance;
+			tolerances[currency] = getDefaultToleranceForPrecision(precision);
 		}
 
 		return tolerances;
@@ -818,50 +1064,110 @@ export class DiagnosticsFeature implements Feature {
 		return cleanStr.length - dotIndex - 1;
 	}
 
+	private collectInvalidAccountRoots(
+		tree: import('web-tree-sitter').Tree,
+		token: CancellationToken,
+		scopeUri: string,
+	): InvalidAccountRootOccurrence[] {
+		this.throwIfCancelled(token);
+		const validRoots = this.optionsManager.getValidRootAccounts(scopeUri);
+		const accountNodes = tree.rootNode.descendantsOfType('account');
+		this.throwIfCancelled(token);
+		return this.filterInvalidAccountNodes(accountNodes, validRoots, token);
+	}
+
+	private collectInvalidAccountRootsInRange(
+		tree: import('web-tree-sitter').Tree,
+		token: CancellationToken,
+		scopeUri: string,
+		startRow: number,
+		endRow: number,
+	): InvalidAccountRootOccurrence[] {
+		this.throwIfCancelled(token);
+		const validRoots = this.optionsManager.getValidRootAccounts(scopeUri);
+		const accountNodes = tree.rootNode.descendantsOfType(
+			'account',
+			{ row: startRow, column: 0 },
+			{ row: endRow + 1, column: 0 },
+		);
+		this.throwIfCancelled(token);
+		return this.filterInvalidAccountNodes(accountNodes, validRoots, token, startRow, endRow);
+	}
+
+	private filterInvalidAccountNodes(
+		accountNodes: readonly import('web-tree-sitter').SyntaxNode[],
+		validRoots: ReadonlySet<string>,
+		token: CancellationToken,
+		minRow?: number,
+		maxRow?: number,
+	): InvalidAccountRootOccurrence[] {
+		const occurrences: InvalidAccountRootOccurrence[] = [];
+		let validRootsList: string | undefined;
+
+		for (let i = 0; i < accountNodes.length; i++) {
+			if ((i & 127) === 0) this.throwIfCancelled(token);
+			const accountNode = accountNodes[i]!;
+			const startPos = accountNode.startPosition;
+			if (minRow !== undefined && startPos.row < minRow) continue;
+			if (maxRow !== undefined && startPos.row > maxRow) continue;
+
+			const accountName = accountNode.text;
+			const colonIdx = accountName.indexOf(':');
+			const root = colonIdx === -1 ? accountName : accountName.slice(0, colonIdx);
+
+			if (root && !validRoots.has(root)) {
+				if (validRootsList === undefined) {
+					validRootsList = Array.from(validRoots).sort().join(', ');
+				}
+				occurrences.push({
+					line: startPos.row,
+					character: startPos.column,
+					accountName,
+					diagnostic: {
+						severity: DiagnosticSeverity.Error,
+						range: asLspRange(accountNode),
+						message: `Invalid root account name "${root}". Valid root account names: ${validRootsList}`,
+						source: DIAGNOSTIC_SOURCE_LOCAL,
+						code: 'invalid-root-account',
+					},
+				});
+			}
+		}
+
+		return occurrences;
+	}
+
+	private dedupInvalidAccountRootOccurrences(
+		occurrences: readonly InvalidAccountRootOccurrence[],
+	): Diagnostic[] {
+		if (occurrences.length === 0) return [];
+		const seenAccounts = new Set<string>();
+		const diagnostics: Diagnostic[] = [];
+		for (let i = 0; i < occurrences.length; i++) {
+			const occ = occurrences[i]!;
+			if (seenAccounts.has(occ.accountName)) continue;
+			seenAccounts.add(occ.accountName);
+			diagnostics.push(occ.diagnostic);
+		}
+		return diagnostics;
+	}
+
 	/**
 	 * Validate that all account root names match the configured root account names
 	 * @param tree The parse tree
 	 * @param diagnostics Array to add diagnostics to
 	 */
-	private async validateAccountRoots(
+	/** @internal Exposed for direct equivalence testing */
+	async validateAccountRoots(
 		tree: import('web-tree-sitter').Tree,
 		diagnostics: Diagnostic[],
 		token: CancellationToken,
 		scopeUri: string,
 	): Promise<void> {
-		this.throwIfCancelled(token);
-		const validRoots = this.optionsManager.getValidRootAccounts(scopeUri);
-
-		const accountNodes = tree.rootNode.descendantsOfType('account');
-		this.throwIfCancelled(token);
-
-		// Track seen accounts to avoid duplicate diagnostics
-		const seenAccounts = new Set<string>();
-
-		for (const accountNode of accountNodes) {
-			this.throwIfCancelled(token);
-			const accountName = accountNode.text;
-
-			// Skip if we've already validated this account
-			if (seenAccounts.has(accountName)) {
-				continue;
-			}
-			seenAccounts.add(accountName);
-
-			// Extract root account name (part before first colon)
-			const root = accountName.split(':')[0];
-
-			// Check if root is valid (root should always exist, but check for safety)
-			if (root && !validRoots.has(root)) {
-				const validRootsList = Array.from(validRoots).sort().join(', ');
-				diagnostics.push({
-					severity: DiagnosticSeverity.Error,
-					range: asLspRange(accountNode),
-					message: `Invalid root account name "${root}". Valid root account names: ${validRootsList}`,
-					source: DIAGNOSTIC_SOURCE_LOCAL,
-					code: 'invalid-root-account',
-				});
-			}
+		const occurrences = this.collectInvalidAccountRoots(tree, token, scopeUri);
+		const deduped = this.dedupInvalidAccountRootOccurrences(occurrences);
+		for (let i = 0; i < deduped.length; i++) {
+			diagnostics.push(deduped[i]!);
 		}
 	}
 }

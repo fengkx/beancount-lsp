@@ -42,7 +42,12 @@ vi.mock('../../common/language', () => ({
 }));
 
 import { SemanticTokenFeature } from '../../common/features/semantic-token';
-import { TokenBuilder } from '../../common/features/semantic-token/token-builder';
+import {
+	fastTokenTypeToIndex,
+	sortAndPackAbsTokens,
+	TOKEN_STRIDE,
+	TokenBuilder,
+} from '../../common/features/semantic-token/token-builder';
 
 type SemanticTokenFeatureInternals = {
 	provideSemanticToken(params: { textDocument: { uri: string } }): Promise<{ data: number[] }>;
@@ -203,5 +208,41 @@ describe('semantic token optimization equivalence', () => {
 		expect(changed).not.toBe(first);
 		expect(queryState.calls).toBe(2);
 		expect(changed.data).toEqual(baselineSemanticTokens(queryState.matches).data);
+	});
+
+	it('deduplicates overlapping same-range tokens without dropping identical strings or duplicating open accounts', async () => {
+		// 1. Two identical `string` tokens should collapse to one (not both be dropped)
+		const stringIdx = fastTokenTypeToIndex('string');
+		const accountIdx = fastTokenTypeToIndex('account');
+		const dedupedStrings = sortAndPackAbsTokens([
+			{ row: 0, column: 5, length: 7, typeIdx: stringIdx, modifiers: 0 },
+			{ row: 0, column: 5, length: 7, typeIdx: stringIdx, modifiers: 0 },
+		]);
+		expect(dedupedStrings).toEqual([0, 5, 7, stringIdx, 0]);
+
+		// 2. Specific token beats generic `string` regardless of input order
+		const stringFirst = sortAndPackAbsTokens([
+			{ row: 0, column: 5, length: 7, typeIdx: stringIdx, modifiers: 0 },
+			{ row: 0, column: 5, length: 7, typeIdx: accountIdx, modifiers: 2 },
+		]);
+		const specificFirst = sortAndPackAbsTokens([
+			{ row: 0, column: 5, length: 7, typeIdx: accountIdx, modifiers: 2 },
+			{ row: 0, column: 5, length: 7, typeIdx: stringIdx, modifiers: 0 },
+		]);
+		expect(stringFirst).toEqual([0, 5, 7, accountIdx, 2]);
+		expect(specificFirst).toEqual([0, 5, 7, accountIdx, 2]);
+
+		// 3. `open` directive merges `account` + `account.definition` into a single non-overlapping token
+		const openText = '2025-01-01 open Assets:Cash CNY\n';
+		const tree = parser.parse(openText);
+		queryState.matches = semanticTokenQuery.matches(tree.rootNode);
+		const document = TextDocument.create('file:///open-dedup.bean', 'beancount', 1, openText);
+		const feature = createFeature(document, () => tree);
+		const result = await feature.provideSemanticToken({ textDocument: { uri: document.uri } });
+
+		// Exactly 4 tokens: date, keyword(open), account(definition), currency
+		expect(result.data.length / TOKEN_STRIDE).toBe(4);
+		// 3rd token (index 2) is Assets:Cash with definition modifier (1 << 1 = 2)
+		expect(result.data.slice(2 * TOKEN_STRIDE, 3 * TOKEN_STRIDE)).toEqual([0, 5, 11, accountIdx, 1 << 1]);
 	});
 });

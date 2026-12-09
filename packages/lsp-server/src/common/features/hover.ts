@@ -89,82 +89,29 @@ export class HoverFeature implements Feature {
 			return null;
 		}
 
-		// First try to find an account at the current position
-		const accountAtPosition = await positionUtils.getAccountAtPosition(
+		// Single parse-tree lookup for account / tag / commodity + range
+		const hoverTarget = await positionUtils.getHoverSymbolAtPosition(
 			this.trees,
 			document,
 			params.position,
 		);
 
-		if (accountAtPosition) {
-			logger.debug(`Found account at position: ${accountAtPosition}`);
-
-			// Get the range of the account
-			const range = await positionUtils.getRangeAtPosition(
-				this.trees,
-				document,
-				params.position,
-			);
-
-			// Create hover content for account
-			const contents = await this.createAccountHoverContents(accountAtPosition, document.uri);
-
-			return {
-				contents,
-				range,
-			};
-		}
-
-		// If not an account, try to find a tag at the current position
-		const tagAtPosition = await positionUtils.getTagAtPosition(
-			this.trees,
-			document,
-			params.position,
-		);
-
-		if (tagAtPosition) {
-			logger.debug(`Found tag at position: ${tagAtPosition}`);
-
-			// Get the range of the tag
-			const range = await positionUtils.getRangeAtPosition(
-				this.trees,
-				document,
-				params.position,
-			);
-
-			// Create hover content for tag
-			const contents = await this.createTagHoverContents(tagAtPosition, document.uri);
-
-			return {
-				contents,
-				range,
-			};
-		}
-
-		// If not a tag, try to find a commodity at the current position
-		const commodityAtPosition = await positionUtils.getCommodityAtPosition(
-			this.trees,
-			document,
-			params.position,
-		);
-
-		if (commodityAtPosition) {
-			logger.debug(`Found commodity at position: ${commodityAtPosition}`);
-
-			// Get the range of the commodity
-			const range = await positionUtils.getRangeAtPosition(
-				this.trees,
-				document,
-				params.position,
-			);
-
-			// Create hover content for commodity
-			const contents = await this.createCommodityHoverContents(commodityAtPosition, document.uri);
-
-			return {
-				contents,
-				range,
-			};
+		if (hoverTarget) {
+			if (hoverTarget.kind === 'account') {
+				logger.debug(`Found account at position: ${hoverTarget.value}`);
+				const contents = await this.createAccountHoverContents(hoverTarget.value, document.uri);
+				return { contents, range: hoverTarget.range };
+			}
+			if (hoverTarget.kind === 'tag') {
+				logger.debug(`Found tag at position: ${hoverTarget.value}`);
+				const contents = await this.createTagHoverContents(hoverTarget.value, document.uri);
+				return { contents, range: hoverTarget.range };
+			}
+			if (hoverTarget.kind === 'commodity') {
+				logger.debug(`Found commodity at position: ${hoverTarget.value}`);
+				const contents = await this.createCommodityHoverContents(hoverTarget.value, document.uri);
+				return { contents, range: hoverTarget.range };
+			}
 		}
 
 		// Check if the hover is on a price directive amount or price keyword

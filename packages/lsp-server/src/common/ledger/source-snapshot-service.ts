@@ -10,10 +10,33 @@ import {
 } from './snapshots';
 
 const INCLUDE_PATTERN = /^\s*include\s+"([^"]+)"/gm;
+const EMPTY_INCLUDES: readonly string[] = [];
+
+function extractRawIncludes(text: string): readonly string[] {
+	if (!text.includes('include')) return EMPTY_INCLUDES;
+	const includes: string[] = [];
+	INCLUDE_PATTERN.lastIndex = 0;
+	for (let match = INCLUDE_PATTERN.exec(text); match; match = INCLUDE_PATTERN.exec(text)) {
+		includes.push(match[1]!);
+	}
+	return includes.length > 0 ? includes : EMPTY_INCLUDES;
+}
+
+function sameStringList(left: readonly string[] | undefined, right: readonly string[]): boolean {
+	if (!left) return false;
+	if (left.length !== right.length) return false;
+	for (let i = 0; i < left.length; i++) {
+		if (left[i] !== right[i]) return false;
+	}
+	return true;
+}
 
 export class SourceSnapshotService {
 	private revision = 0;
 	private files = new Map<string, SourceFileSnapshot>();
+	private readonly rawIncludesByUri = new Map<string, readonly string[]>();
+	private cachedIncludeGraph: IncludeGraph;
+	private cachedReachableUris: ReadonlySet<string>;
 	private currentSnapshot: SourceSnapshot;
 	private readonly contextId: string;
 	private readonly onDidChangeEmitter = new Emitter<SourceSnapshotChange>();
@@ -25,7 +48,9 @@ export class SourceSnapshotService {
 		readonly mainFileUri: string,
 	) {
 		this.contextId = createLedgerContextId(workspaceUri, mainFileUri);
-		this.currentSnapshot = this.buildSnapshot();
+		this.cachedIncludeGraph = { edges: new Map(), unresolved: new Map() };
+		this.cachedReachableUris = new Set([mainFileUri]);
+		this.currentSnapshot = this.buildSnapshot(true);
 	}
 
 	get snapshot(): SourceSnapshot {
@@ -55,7 +80,11 @@ export class SourceSnapshotService {
 		}
 		const removed = [...this.files.keys()].filter(uri => !next.has(uri));
 		this.files = next;
-		this.commit([...next.values()], removed);
+		this.rawIncludesByUri.clear();
+		for (const [uri, file] of next) {
+			this.rawIncludesByUri.set(uri, extractRawIncludes(file.text));
+		}
+		this.commit([...next.values()], removed, true);
 		return this.currentSnapshot;
 	}
 
@@ -70,19 +99,29 @@ export class SourceSnapshotService {
 		if (previous?.text === text && previous.documentVersion === documentVersion && previous.origin === origin) {
 			return;
 		}
+		const isNewFile = previous === undefined;
 		const file = { uri, text, documentVersion, origin } satisfies SourceFileSnapshot;
 		this.files.set(uri, file);
-		this.commit([file], []);
+		const prevIncludes = this.rawIncludesByUri.get(uri);
+		const nextIncludes = extractRawIncludes(text);
+		const includeGraphChanged = isNewFile || !sameStringList(prevIncludes, nextIncludes);
+		this.rawIncludesByUri.set(uri, nextIncludes);
+		this.commit([file], [], includeGraphChanged);
 	}
 
 	remove(uri: string): void {
 		if (!this.files.delete(uri)) return;
-		this.commit([], [uri]);
+		this.rawIncludesByUri.delete(uri);
+		this.commit([], [uri], true);
 	}
 
-	private commit(updates: readonly SourceFileSnapshot[], removed: readonly string[]): void {
+	private commit(
+		updates: readonly SourceFileSnapshot[],
+		removed: readonly string[],
+		includeGraphChanged: boolean,
+	): void {
 		this.revision += 1;
-		this.currentSnapshot = this.buildSnapshot();
+		this.currentSnapshot = this.buildSnapshot(includeGraphChanged);
 		this.onDidChangeEmitter.fire({
 			contextId: this.contextId,
 			revision: this.revision,
@@ -91,28 +130,31 @@ export class SourceSnapshotService {
 		});
 	}
 
-	private buildSnapshot(): SourceSnapshot {
-		const includeGraph = this.buildIncludeGraph();
+	private buildSnapshot(includeGraphChanged: boolean): SourceSnapshot {
+		if (includeGraphChanged) {
+			this.cachedIncludeGraph = this.buildIncludeGraph();
+			this.cachedReachableUris = this.findReachable(this.cachedIncludeGraph);
+		}
 		return {
 			contextId: this.contextId,
 			workspaceUri: this.workspaceUri,
 			mainFileUri: this.mainFileUri,
 			revision: this.revision,
 			files: new Map(this.files),
-			reachableUris: this.findReachable(includeGraph),
-			includeGraph,
+			reachableUris: this.cachedReachableUris,
+			includeGraph: this.cachedIncludeGraph,
 		};
 	}
 
 	private buildIncludeGraph(): IncludeGraph {
 		const edges = new Map<string, ReadonlySet<string>>();
 		const unresolved = new Map<string, readonly string[]>();
-		for (const [uri, file] of this.files) {
+		for (const uri of this.files.keys()) {
 			const targets = new Set<string>();
 			const missing: string[] = [];
-			INCLUDE_PATTERN.lastIndex = 0;
-			for (let match = INCLUDE_PATTERN.exec(file.text); match; match = INCLUDE_PATTERN.exec(file.text)) {
-				const raw = match[1]!;
+			const rawIncludes = this.rawIncludesByUri.get(uri) ?? EMPTY_INCLUDES;
+			for (let i = 0; i < rawIncludes.length; i++) {
+				const raw = rawIncludes[i]!;
 				const resolved = this.resolveInclude(uri, raw);
 				if (resolved && this.files.has(resolved)) targets.add(resolved);
 				else missing.push(raw);

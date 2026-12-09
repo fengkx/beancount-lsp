@@ -2,10 +2,11 @@ import { Logger } from '@bean-lsp/shared';
 import * as lsp from 'vscode-languageserver';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { URI, Utils } from 'vscode-uri';
+import type Parser from 'web-tree-sitter';
 import { asLspRange } from '../common';
 import { DocumentStore } from '../document-store';
-import { TreeQuery } from '../language';
 import { Trees } from '../trees';
+import { getRecoverableTopLevelNodes } from '../utils/top-level-nodes';
 
 // Create a logger for document links
 const logger = new Logger('document-links');
@@ -15,6 +16,8 @@ const logger = new Logger('document-links');
  * This feature detects include statements and converts them to clickable links.
  */
 export class DocumentLinksFeature {
+	private readonly linksCache = new WeakMap<Parser.Tree, lsp.DocumentLink[]>();
+
 	constructor(
 		private readonly documents: DocumentStore,
 		private readonly trees: Trees,
@@ -65,7 +68,6 @@ export class DocumentLinksFeature {
 	 * Finds all include directives in a document and converts them to links
 	 */
 	private async findIncludeLinks(document: TextDocument): Promise<lsp.DocumentLink[]> {
-		const links: lsp.DocumentLink[] = [];
 		const lease = await this.trees.acquireParseTree(document);
 
 		if (!lease) {
@@ -75,59 +77,64 @@ export class DocumentLinksFeature {
 		const tree = lease.tree;
 
 		try {
-			// Use the include query to find all include directives
-			const captures = await TreeQuery.captures('(include (string) @path)', tree);
+			const cached = this.linksCache.get(tree);
+			if (cached) {
+				return cached;
+			}
 
-			for (const capture of captures) {
-				// Extract the string content without quotes
-				const pathNode = capture.node;
-				const pathText = pathNode.text;
-				const filePath = pathText.replace(/^"|"$/g, '');
+			const links: lsp.DocumentLink[] = [];
+			const includeNodes = getRecoverableTopLevelNodes(tree, 'include');
+			if (includeNodes.length === 0) {
+				this.linksCache.set(tree, links);
+				return links;
+			}
 
-				// Create a range for the string node
-				const range = asLspRange(pathNode);
+			const docUri = URI.parse(document.uri);
+			const docDirUri = Utils.dirname(docUri);
 
-				// Skip creating links for glob patterns
-				if (this.containsGlobPattern(filePath)) {
-					logger.debug(`Skipping link creation for glob pattern: ${filePath}`);
-					continue;
-				}
+			for (const includeNode of includeNodes) {
+				for (let i = 0; i < includeNode.namedChildCount; i++) {
+					const pathNode = includeNode.namedChild(i);
+					if (!pathNode || pathNode.type !== 'string') continue;
 
-				// Resolve the target relative to the current document
-				const docUri = URI.parse(document.uri);
+					// Extract the string content without quotes
+					const pathText = pathNode.text;
+					const filePath = pathText.replace(/^"|"$/g, '');
 
-				try {
-					let targetUri: URI;
+					// Create a range for the string node
+					const range = asLspRange(pathNode);
 
-					if (filePath.startsWith('/')) {
-						// For absolute paths, just modify the path part of the original URI
-						targetUri = docUri.with({ path: filePath });
-					} else {
-						// For relative paths, use Utils.joinPath which handles URI paths correctly
-						// Get directory of current document first
-						const docDirUri = Utils.dirname(docUri);
-						// Join with the include path
-						targetUri = Utils.joinPath(docDirUri, filePath);
+					// Skip creating links for glob patterns
+					if (this.containsGlobPattern(filePath)) {
+						logger.debug(`Skipping link creation for glob pattern: ${filePath}`);
+						continue;
 					}
 
-					links.push({
-						range,
-						target: targetUri.toString(),
-						tooltip: `Open ${Utils.basename(targetUri)}`,
-					});
+					try {
+						const targetUri = filePath.startsWith('/')
+							? docUri.with({ path: filePath })
+							: Utils.joinPath(docDirUri, filePath);
 
-					logger.debug(`Found include link: ${filePath} -> ${targetUri.toString()}`);
-				} catch (e) {
-					logger.warn(`Failed to resolve include path: ${filePath}`, e);
+						links.push({
+							range,
+							target: targetUri.toString(),
+							tooltip: `Open ${Utils.basename(targetUri)}`,
+						});
+
+						logger.debug(`Found include link: ${filePath} -> ${targetUri.toString()}`);
+					} catch (e) {
+						logger.warn(`Failed to resolve include path: ${filePath}`, e);
+					}
 				}
 			}
+			this.linksCache.set(tree, links);
+			return links;
 		} catch (e) {
 			logger.error(`Error finding include links: ${e}`);
+			return [];
 		} finally {
 			lease.dispose();
 		}
-
-		return links;
 	}
 
 	/**

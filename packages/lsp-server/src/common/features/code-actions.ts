@@ -5,6 +5,7 @@ import { asLspRange } from '../common';
 import { DocumentStore } from '../document-store';
 import { Trees } from '../trees';
 import { parseExpression } from '../utils/expression-parser';
+import { getTopLevelNamedNodesInRowRange } from '../utils/top-level-nodes';
 import { Feature, RealBeancountManager } from './types';
 
 const logger = new Logger('CodeAction');
@@ -158,9 +159,14 @@ export class CodeActionFeature implements Feature {
 	}
 
 	private findNodeOfTypeAtLine(tree: import('web-tree-sitter').Tree, type: string, line: number) {
-		const nodes = tree.rootNode.descendantsOfType(type);
-		for (const n of nodes) {
-			if (n.startPosition.row === line) return n;
+		const candidates = getTopLevelNamedNodesInRowRange(tree.rootNode, line, line);
+		const startPos = { row: line, column: 0 };
+		const endPos = { row: line + 1, column: 0 };
+		for (const candidate of candidates) {
+			const nodes = candidate.descendantsOfType(type, startPos, endPos);
+			for (const n of nodes) {
+				if (n.startPosition.row === line) return n;
+			}
 		}
 		return null;
 	}
@@ -268,15 +274,28 @@ export class CodeActionFeature implements Feature {
 		document: TextDocument,
 		range: lsp.Range,
 	): Promise<lsp.CodeAction | null> {
-		// Find the transaction that intersects the selection start
-		const txns = tree.rootNode.descendantsOfType(
-			'transaction',
-			{ row: range.start.line, column: range.start.character },
-			{ row: range.end.line, column: range.end.character },
-		);
-		const targetTxn = txns.find(t =>
-			t.startPosition.row <= range.end.line && t.endPosition.row >= range.start.line
-		);
+		// Find the transaction that intersects the selection range in O(log N)
+		const startPos = { row: range.start.line, column: range.start.character };
+		const endPos = { row: range.end.line, column: range.end.character };
+		let targetTxn: import('web-tree-sitter').SyntaxNode | null = null;
+		const candidates = getTopLevelNamedNodesInRowRange(tree.rootNode, range.start.line, range.end.line);
+		for (const candidate of candidates) {
+			if (candidate.type === 'transaction') {
+				if (candidate.startPosition.row <= range.end.line && candidate.endPosition.row >= range.start.line) {
+					targetTxn = candidate;
+					break;
+				}
+			} else if (candidate.type === 'ERROR' || candidate.type === 'section') {
+				const txns = candidate.descendantsOfType('transaction', startPos, endPos);
+				const found = txns.find(t =>
+					t.startPosition.row <= range.end.line && t.endPosition.row >= range.start.line
+				);
+				if (found) {
+					targetTxn = found;
+					break;
+				}
+			}
+		}
 		if (!targetTxn) return null;
 
 		// Collect postings inside this transaction
@@ -446,28 +465,22 @@ export class CodeActionFeature implements Feature {
 		document: TextDocument,
 		range: lsp.Range,
 	): Promise<lsp.CodeAction | null> {
-		let exprNodes = tree.rootNode.descendantsOfType(
-			'amount_tolerance',
-			{ row: range.start.line, column: range.start.character },
-			{ row: range.end.line, column: range.end.character },
-		);
-		if (exprNodes.length === 0) {
-			exprNodes = tree.rootNode.descendantsOfType(
-				'amount',
-				{ row: range.start.line, column: range.start.character },
-				{ row: range.end.line, column: range.end.character },
-			);
-		}
-		if (exprNodes.length === 0) {
-			exprNodes = tree.rootNode.descendantsOfType(
-				'incomplete_amount',
-				{ row: range.start.line, column: range.start.character },
-				{ row: range.end.line, column: range.end.character },
-			);
-		}
-		if (exprNodes.length === 0) return null;
+		const startPos = { row: range.start.line, column: range.start.character };
+		const endPos = { row: range.end.line, column: range.end.character };
+		const candidates = getTopLevelNamedNodesInRowRange(tree.rootNode, range.start.line, range.end.line);
+		if (candidates.length === 0) return null;
 
-		const exprNode = exprNodes[0];
+		const findFirstMatchingType = (type: string): import('web-tree-sitter').SyntaxNode | undefined => {
+			for (const candidate of candidates) {
+				const matches = candidate.descendantsOfType(type, startPos, endPos);
+				if (matches.length > 0) return matches[0];
+			}
+			return undefined;
+		};
+
+		const exprNode = findFirstMatchingType('amount_tolerance')
+			?? findFirstMatchingType('amount')
+			?? findFirstMatchingType('incomplete_amount');
 		if (!exprNode) return null;
 		if (!['amount', 'amount_tolerance', 'incomplete_amount'].includes(exprNode.type)) {
 			return null;

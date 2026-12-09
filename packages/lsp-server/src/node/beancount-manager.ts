@@ -30,7 +30,8 @@ import {
 	RealBeancountManager,
 	RuntimeEvaluationState,
 } from '../common/features/types';
-import type { SourceSnapshot } from '../common/ledger/snapshots';
+import { SubaccountBalanceIndex } from '../common/utils/subaccount-index';
+import type { SourceFileSnapshot, SourceSnapshot } from '../common/ledger/snapshots';
 import { SourceSnapshotService } from '../common/ledger/source-snapshot-service';
 import { globalEventBus, GlobalEvents, LedgerContextEvent } from '../common/utils/event-bus';
 import { onDidChangeWatchedFiles } from '../common/utils/watched-files';
@@ -337,6 +338,11 @@ class BeancountManager implements RealBeancountManager {
 	private sourceSubscription: { dispose(): void } | null = null;
 	private readonly shadowWorkspace = new ShadowWorkspace();
 	private shadowSyncPromise: Promise<void> = Promise.resolve();
+	private readonly pendingShadowUpdates = new Map<string, SourceFileSnapshot>();
+	private readonly pendingShadowRemovals = new Set<string>();
+	private pendingShadowContextId = '';
+	private pendingShadowRevision = 0;
+	private readonly subaccountIndex = new SubaccountBalanceIndex();
 	private liveBuffersEnabled = true;
 	private workspaceUri: string | null = null;
 	private hasWarnedLiveBufferFallback = false;
@@ -456,31 +462,26 @@ class BeancountManager implements RealBeancountManager {
 				if (this.hasDirtyExternalInclude(snapshot)) {
 					throw new Error('an included file outside the workspace has unsaved changes');
 				}
+				this.pendingShadowUpdates.clear();
+				this.pendingShadowRemovals.clear();
 				await this.shadowWorkspace.reset(snapshot);
 				await this.beancheckRpcClient?.clearCache();
 				this.markBeancheckInputChanged('shadow-reset');
 				this.sourceSubscription = this.sourceService.onDidChange(change => {
 					this.markBeancheckInputChanged('document-sync');
 					const generation = this.inputGeneration;
-					const removedRuntimePaths = change.removed.map(uri => this.shadowWorkspace.mapSourcePath(uri));
-					this.shadowSyncPromise = this.shadowSyncPromise
-						.then(async () => {
-							await this.shadowWorkspace.sync(change);
-							const updatedRuntimePaths = change.updates.map(file =>
-								this.shadowWorkspace.mapSourcePath(file.uri)
-							);
-							const invalidated = [...removedRuntimePaths, ...updatedRuntimePaths];
-							if (invalidated.length > 0) {
-								await this.beancheckRpcClient?.invalidateFiles(invalidated);
-							}
-						})
-						.catch(error => {
-							this.fallbackToSavedFiles(error);
-						});
-					void this.shadowSyncPromise.then(() => {
-						// Single unified full run computes both diagnostics and balances in ~6ms!
-						this.scheduleBeancheckDebounced(generation, 150);
-					});
+					this.pendingShadowContextId = change.contextId;
+					this.pendingShadowRevision = change.revision;
+					for (const uri of change.removed) {
+						this.pendingShadowUpdates.delete(uri);
+						this.pendingShadowRemovals.add(uri);
+					}
+					for (const file of change.updates) {
+						this.pendingShadowRemovals.delete(file.uri);
+						this.pendingShadowUpdates.set(file.uri, file);
+					}
+					// Coalesce shadow disk writes & RPC invalidations until debounce fires
+					this.scheduleBeancheckDebounced(generation, 150);
 				});
 			} catch (error) {
 				this.fallbackToSavedFiles(error);
@@ -530,7 +531,7 @@ class BeancountManager implements RealBeancountManager {
 		}
 
 		try {
-			await this.shadowSyncPromise;
+			await this.flushPendingShadowSync();
 			if (this.liveBuffersEnabled && await this.ensureShadowWorkspaceMaterialized()) {
 				this.logger.warn('Shadow workspace disappeared and was rebuilt before beancheck.');
 				await this.beancheckRpcClient?.clearCache();
@@ -568,6 +569,43 @@ class BeancountManager implements RealBeancountManager {
 			this.disposeBeancheckRpcClient();
 			return null;
 		}
+	}
+
+	private async flushPendingShadowSync(): Promise<void> {
+		if (!this.liveBuffersEnabled) {
+			await this.shadowSyncPromise;
+			return;
+		}
+		if (this.pendingShadowUpdates.size === 0 && this.pendingShadowRemovals.size === 0) {
+			await this.shadowSyncPromise;
+			return;
+		}
+		const operation = this.shadowSyncPromise.then(async () => {
+			while (this.pendingShadowUpdates.size > 0 || this.pendingShadowRemovals.size > 0) {
+				if (!this.liveBuffersEnabled) break;
+				const updates = Array.from(this.pendingShadowUpdates.values());
+				const removed = Array.from(this.pendingShadowRemovals);
+				this.pendingShadowUpdates.clear();
+				this.pendingShadowRemovals.clear();
+				const removedRuntimePaths = removed.map(uri => this.shadowWorkspace.mapSourcePath(uri));
+				await this.shadowWorkspace.sync({
+					contextId: this.pendingShadowContextId,
+					revision: this.pendingShadowRevision,
+					updates,
+					removed,
+				});
+				const updatedRuntimePaths = updates.map(file => this.shadowWorkspace.mapSourcePath(file.uri));
+				const invalidated = [...removedRuntimePaths, ...updatedRuntimePaths];
+				if (invalidated.length > 0) {
+					await this.beancheckRpcClient?.invalidateFiles(invalidated);
+				}
+			}
+		});
+		const guarded = operation.catch(error => {
+			this.fallbackToSavedFiles(error);
+		});
+		this.shadowSyncPromise = guarded;
+		await guarded;
 	}
 
 	private async ensureShadowWorkspaceMaterialized(): Promise<boolean> {
@@ -621,6 +659,8 @@ class BeancountManager implements RealBeancountManager {
 		this.sourceSubscription = null;
 		this.sourceService?.dispose();
 		this.sourceService = null;
+		this.pendingShadowUpdates.clear();
+		this.pendingShadowRemovals.clear();
 		this.shadowSyncPromise = Promise.resolve();
 		this.markBeancheckInputChanged('live-buffer-fallback');
 		if (this.hasWarnedLiveBufferFallback) return;
@@ -862,27 +902,11 @@ class BeancountManager implements RealBeancountManager {
 	}
 
 	getSubaccountBalances(account: string): Map<string, Amount[]> {
-		const accounts = this.effectiveResult?.general?.accounts;
-
-		const subaccounts = new Map();
-
-		if (!accounts) {
-			return subaccounts;
-		}
-
-		const prefix = account + ':';
-
-		for (const [candidateAccount, value] of Object.entries(accounts)) {
-			if (!candidateAccount.startsWith(prefix) && !(candidateAccount === account)) {
-				continue;
-			}
-
-			const details = value as AccountDetails;
-			const balances = details.balance.map(balanceStr => this.parseAmountString(balanceStr));
-			subaccounts.set(candidateAccount, balances);
-		}
-
-		return subaccounts;
+		return this.subaccountIndex.getSubaccountBalances(
+			this.effectiveResult?.general?.accounts,
+			account,
+			balanceStr => this.parseAmountString(balanceStr),
+		);
 	}
 
 	getPadAmounts(filePath: string, line: number): Amount[] | null {
@@ -947,7 +971,7 @@ class BeancountManager implements RealBeancountManager {
 		if (this.appliedBeancheckGeneration !== this.inputGeneration) {
 			throw new Error('Ledger evaluation is not current; retry after validation completes.');
 		}
-		await this.shadowSyncPromise;
+		await this.flushPendingShadowSync();
 		const python3Path = await this.getPython3Path();
 		const { stdout: prefix } = await $`${python3Path} -c ${'import sys; print(sys.prefix)'}`;
 
@@ -973,7 +997,7 @@ class BeancountManager implements RealBeancountManager {
 		const client = await this.ensureBeancheckRpcClient(python3Path);
 		const tokenSource = new CancellationTokenSource();
 		try {
-			await this.shadowSyncPromise;
+			await this.flushPendingShadowSync();
 			const inputFile = this.liveBuffersEnabled ? this.shadowWorkspace.mainFilePath : this.mainFile;
 			const targetFile = this.liveBuffersEnabled
 				? this.shadowWorkspace.mapSourcePath(params.targetUri)

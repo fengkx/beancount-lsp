@@ -2,7 +2,7 @@ import { Logger } from '@bean-lsp/shared';
 import * as lsp from 'vscode-languageserver';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { URI } from 'vscode-uri';
-import type { SyntaxNode } from 'web-tree-sitter';
+import type { SyntaxNode, Tree } from 'web-tree-sitter';
 import { asLspRange } from '../common';
 import { DocumentStore } from '../document-store';
 import { Trees } from '../trees';
@@ -14,6 +14,10 @@ const logger = new Logger('CodeLens');
 
 export class CodeLensFeature implements Feature {
 	private codeLensConfigs = new Map<string, { enable: boolean; accountBalance: boolean; pad: boolean }>();
+	private readonly codeLensCache = new WeakMap<
+		Tree,
+		{ accountBalance: boolean; pad: boolean; lenses: lsp.CodeLens[] }
+	>();
 	private connection: lsp.Connection | null = null;
 	private refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -133,6 +137,15 @@ export class CodeLensFeature implements Feature {
 		}
 
 		return await this.trees.withParseTree(document, tree => {
+			const cached = this.codeLensCache.get(tree);
+			if (
+				cached
+				&& cached.accountBalance === codeLensConfig.accountBalance
+				&& cached.pad === codeLensConfig.pad
+			) {
+				// Return shallow copies so resolveCodeLens mutating `.command` never pollutes cache
+				return cached.lenses.map(lens => ({ range: lens.range, data: lens.data }));
+			}
 			const codeLenses: lsp.CodeLens[] = [];
 			if (codeLensConfig.accountBalance) {
 				codeLenses.push(...this.getAccountDefinitionCodeLenses(
@@ -146,7 +159,12 @@ export class CodeLensFeature implements Feature {
 					document,
 				));
 			}
-			return codeLenses;
+			this.codeLensCache.set(tree, {
+				accountBalance: codeLensConfig.accountBalance,
+				pad: codeLensConfig.pad,
+				lenses: codeLenses,
+			});
+			return codeLenses.map(lens => ({ range: lens.range, data: lens.data }));
 		}) ?? [];
 	}
 

@@ -4,6 +4,7 @@ import { Disposable, Position } from 'vscode-languageserver';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import Parser from 'web-tree-sitter';
 import { DocumentStore, TextDocumentChange2 } from './document-store';
+import { expandRowRangeToTopLevelBounds, getInclusiveEndRow } from './utils/top-level-nodes';
 
 // Create a logger for the trees module
 const logger = new Logger('trees');
@@ -16,7 +17,8 @@ class Entry {
 	constructor(
 		public version: number,
 		public tree: Parser.Tree,
-		public edits: Parser.Edit[][],
+		public edits: Array<{ edits: Parser.Edit[]; sequential: boolean }>,
+		public readonly treeId: number,
 	) {}
 
 	acquire(): () => void {
@@ -45,14 +47,170 @@ class Entry {
 	}
 }
 
+export interface TreeDelta {
+	readonly previousTreeId: number;
+	readonly dirtyOldStartRow: number;
+	readonly dirtyOldEndRow: number;
+	readonly dirtyNewStartRow: number;
+	readonly dirtyNewEndRow: number;
+	readonly lineDelta: number;
+}
+
 export interface ParseTreeLease extends Disposable {
 	readonly tree: Parser.Tree;
+}
+
+interface EditedRowSpan {
+	dirtyNewStartRow: number;
+	dirtyNewEndRow: number;
+	totalLineDelta: number;
+}
+
+/**
+ * Computes the union of rows touched by a sequence of applied edits, expressed in
+ * the final (post-edit) document's row coordinate space, plus the net line delta.
+ */
+function computeEditedRowSpan(flatEdits: readonly Parser.Edit[]): EditedRowSpan | undefined {
+	let dirtyNewStartRow = Number.POSITIVE_INFINITY;
+	let dirtyNewEndRow = -1;
+	let totalLineDelta = 0;
+
+	for (let i = 0; i < flatEdits.length; i++) {
+		const edit = flatEdits[i]!;
+		const eStart = edit.startPosition.row;
+		const eOldEnd = edit.oldEndPosition.row;
+		const eNewEnd = edit.newEndPosition.row;
+		const eDelta = eNewEnd - eOldEnd;
+
+		if (dirtyNewStartRow <= dirtyNewEndRow) {
+			if (dirtyNewStartRow > eOldEnd) {
+				dirtyNewStartRow += eDelta;
+			} else if (dirtyNewStartRow >= eStart) {
+				dirtyNewStartRow = Math.min(dirtyNewStartRow, eStart);
+			}
+			if (dirtyNewEndRow >= eOldEnd) {
+				dirtyNewEndRow += eDelta;
+			} else if (dirtyNewEndRow >= eStart) {
+				dirtyNewEndRow = Math.max(dirtyNewEndRow, eNewEnd);
+			}
+		}
+
+		dirtyNewStartRow = Math.min(dirtyNewStartRow, eStart);
+		dirtyNewEndRow = Math.max(dirtyNewEndRow, eNewEnd);
+		totalLineDelta += eDelta;
+	}
+
+	if (!Number.isFinite(dirtyNewStartRow) || dirtyNewEndRow < 0) {
+		return undefined;
+	}
+	return { dirtyNewStartRow, dirtyNewEndRow, totalLineDelta };
+}
+
+function mergeTreeChangedRanges(
+	editedBase: Parser.Tree,
+	newTree: Parser.Tree,
+	span: EditedRowSpan,
+): void {
+	if (typeof editedBase.getChangedRanges !== 'function') return;
+
+	const changedRanges = editedBase.getChangedRanges(newTree);
+	for (let i = 0; i < changedRanges.length; i++) {
+		const range = changedRanges[i]!;
+		const rStart = range.startPosition.row;
+		const rEnd = getInclusiveEndRow(rStart, range.endPosition.row, range.endPosition.column);
+		span.dirtyNewStartRow = Math.min(span.dirtyNewStartRow, rStart);
+		span.dirtyNewEndRow = Math.max(span.dirtyNewEndRow, rEnd);
+	}
+}
+
+function computeTreeDelta(
+	previousTreeId: number,
+	oldTree: Parser.Tree,
+	editedBase: Parser.Tree,
+	newTree: Parser.Tree,
+	flatEdits: readonly Parser.Edit[],
+	totalLineCount: number,
+): TreeDelta | undefined {
+	if (
+		flatEdits.length === 0
+		|| !oldTree.rootNode
+		|| !newTree.rootNode
+		|| typeof oldTree.rootNode.child !== 'function'
+		|| typeof newTree.rootNode.child !== 'function'
+	) {
+		return undefined;
+	}
+
+	const span = computeEditedRowSpan(flatEdits);
+	if (!span) return undefined;
+
+	mergeTreeChangedRanges(editedBase, newTree, span);
+
+	let { dirtyNewStartRow, dirtyNewEndRow } = span;
+	const { totalLineDelta } = span;
+	let dirtyOldStartRow = dirtyNewStartRow;
+	let dirtyOldEndRow = dirtyNewEndRow - totalLineDelta;
+
+	// Expand to enclosing top-level directive boundaries in both trees so no directive
+	// straddles the dirty window (converges in at most 2 passes).
+	for (let pass = 0; pass < 2; pass++) {
+		const prevNewStart = dirtyNewStartRow;
+		const prevNewEnd = dirtyNewEndRow;
+		const prevOldStart = dirtyOldStartRow;
+		const prevOldEnd = dirtyOldEndRow;
+
+		const newBounds = expandRowRangeToTopLevelBounds(newTree.rootNode, dirtyNewStartRow, dirtyNewEndRow);
+		dirtyNewStartRow = newBounds.startRow;
+		dirtyNewEndRow = newBounds.endRow;
+		dirtyOldStartRow = Math.min(dirtyOldStartRow, dirtyNewStartRow);
+		dirtyOldEndRow = Math.max(dirtyOldEndRow, dirtyNewEndRow - totalLineDelta);
+
+		if (dirtyOldEndRow >= dirtyOldStartRow) {
+			const oldBounds = expandRowRangeToTopLevelBounds(oldTree.rootNode, dirtyOldStartRow, dirtyOldEndRow);
+			dirtyOldStartRow = oldBounds.startRow;
+			dirtyOldEndRow = oldBounds.endRow;
+			dirtyNewStartRow = Math.min(dirtyNewStartRow, dirtyOldStartRow);
+			dirtyNewEndRow = Math.max(dirtyNewEndRow, dirtyOldEndRow + totalLineDelta);
+		}
+
+		if (
+			dirtyNewStartRow === prevNewStart
+			&& dirtyNewEndRow === prevNewEnd
+			&& dirtyOldStartRow === prevOldStart
+			&& dirtyOldEndRow === prevOldEnd
+		) {
+			break;
+		}
+	}
+
+	if (dirtyNewStartRow < 0 || dirtyOldStartRow < 0) {
+		return undefined;
+	}
+	if (dirtyNewEndRow < dirtyNewStartRow - 1 || dirtyOldEndRow < dirtyOldStartRow - 1) {
+		return undefined;
+	}
+	// If the dirty window covers more than half the document, incremental patching is not worth it
+	if (totalLineCount > 0 && (dirtyNewEndRow - dirtyNewStartRow + 1) > Math.max(200, totalLineCount * 0.5)) {
+		return undefined;
+	}
+
+	return {
+		previousTreeId,
+		dirtyOldStartRow,
+		dirtyOldEndRow,
+		dirtyNewStartRow,
+		dirtyNewEndRow,
+		lineDelta: totalLineDelta,
+	};
 }
 
 export class Trees {
 	private readonly _cache = new LRUMap<string, Entry>(100);
 	private readonly _parseQueue = new Map<string, Promise<Entry | undefined>>();
 	private readonly _epochs = new Map<string, number>();
+	private readonly _treeIds = new WeakMap<Parser.Tree, number>();
+	private readonly _treeDeltas = new WeakMap<Parser.Tree, TreeDelta>();
+	private _nextTreeId = 0;
 	private _disposed = false;
 
 	private readonly _listener: Disposable[] = [];
@@ -69,10 +227,22 @@ export class Trees {
 				}
 				const info = this._cache.get(e.document.uri);
 				if (info) {
-					info.edits.push(Trees.asEdits(e));
+					if (e.sequentialEdits?.length) {
+						info.edits.push({ edits: e.sequentialEdits, sequential: true });
+					} else {
+						info.edits.push({ edits: Trees.asEdits(e), sequential: false });
+					}
 				}
 			}),
 		);
+	}
+
+	public getTreeId(tree: Parser.Tree): number | undefined {
+		return this._treeIds.get(tree);
+	}
+
+	public getTreeDelta(tree: Parser.Tree): TreeDelta | undefined {
+		return this._treeDeltas.get(tree);
 	}
 
 	public invalidateCache(uri: string) {
@@ -163,17 +333,37 @@ export class Trees {
 			const text = document.getText();
 			const canParseIncrementally = current
 				&& current.edits.length > 0
-				&& current.edits.every(edits => edits.length === 1);
+				&& current.edits.every(batch => batch.sequential || batch.edits.length === 1);
 			let tree: Parser.Tree;
+			let delta: TreeDelta | undefined;
 			if (canParseIncrementally) {
 				incrementalBase = current.tree.copy();
-				for (const [delta] of current.edits) incrementalBase.edit(delta!);
+				const flatEdits: Parser.Edit[] = [];
+				for (const batch of current.edits) {
+					for (const edit of batch.edits) {
+						incrementalBase.edit(edit);
+						flatEdits.push(edit);
+					}
+				}
 				tree = parser.parse(text, incrementalBase);
+				delta = computeTreeDelta(
+					current.treeId,
+					current.tree,
+					incrementalBase,
+					tree,
+					flatEdits,
+					document.lineCount,
+				);
 			} else {
 				tree = parser.parse(text);
 			}
 
-			const next = new Entry(document.version, tree, []);
+			const treeId = ++this._nextTreeId;
+			this._treeIds.set(tree, treeId);
+			if (delta) {
+				this._treeDeltas.set(tree, delta);
+			}
+			const next = new Entry(document.version, tree, [], treeId);
 			const replaced = this._cache.setpop(document.uri, next);
 			replaced?.value.retire();
 			return next;
