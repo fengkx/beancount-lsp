@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.0.195
+
+- chore(lsp-client): bump version to 0.0.195 ([a6c1911](https://github.com/fengkx/beancount-lsp/commit/a6c1911))
+- perf(lsp): Optimize PriceMap, SymbolIndex, and the end-to-end incremental editing pipeline (Node & Web WASM) (#174) ([7ea5655](https://github.com/fengkx/beancount-lsp/commit/7ea5655))
+
 ## v0.0.193
 
 - chore(lsp-client): bump version to 0.0.193 ([ffb238f](https://github.com/fengkx/beancount-lsp/commit/ffb238f))
