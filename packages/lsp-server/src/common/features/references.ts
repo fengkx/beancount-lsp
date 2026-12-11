@@ -23,6 +23,10 @@ export class ReferencesFeature {
 	/**
 	 * Registers the references handler with the language server connection
 	 */
+	getCapabilities(): lsp.ServerCapabilities {
+		return { referencesProvider: true };
+	}
+
 	register(connection: lsp.Connection): void {
 		connection.onReferences((params) => this.onReferences(params));
 	}

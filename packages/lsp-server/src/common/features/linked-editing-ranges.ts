@@ -2,9 +2,9 @@ import { Logger } from '@bean-lsp/shared';
 import {
 	Connection,
 	LinkedEditingRangeParams,
-	LinkedEditingRangeRegistrationOptions,
 	LinkedEditingRangeRequest,
 	LinkedEditingRanges,
+	ServerCapabilities,
 } from 'vscode-languageserver';
 import type Parser from 'web-tree-sitter';
 import { asLspRange } from '../common';
@@ -24,11 +24,11 @@ export class LinkedEditingRangeFeature implements Feature {
 		private readonly trees: Trees,
 	) {}
 
+	getCapabilities(): ServerCapabilities {
+		return { linkedEditingRangeProvider: true };
+	}
+
 	register(connection: Connection): void {
-		const registerOptions: LinkedEditingRangeRegistrationOptions = {
-			documentSelector: [{ language: 'beancount' }],
-		};
-		connection.client.register(LinkedEditingRangeRequest.type, registerOptions);
 		connection.onRequest(LinkedEditingRangeRequest.type, this.provideLinkedEditingRanges.bind(this));
 	}
 

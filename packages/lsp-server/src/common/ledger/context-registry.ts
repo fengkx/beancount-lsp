@@ -28,7 +28,7 @@ export class LedgerContextRegistry {
 	}
 
 	async initialize(): Promise<void> {
-		const folders = await this.connection.workspace.getWorkspaceFolders() ?? [];
+		const folders = this.documents.workspaceFolders;
 		await this.documents.refetchBeanFiles();
 		for (const folder of folders) await this.createOrReplaceContext(folder);
 		if (!this.initialized) {
@@ -38,7 +38,7 @@ export class LedgerContextRegistry {
 	}
 
 	async refreshConfiguration(): Promise<void> {
-		const folders = await this.connection.workspace.getWorkspaceFolders() ?? [];
+		const folders = this.documents.workspaceFolders;
 		const active = new Set(folders.map(folder => folder.uri));
 		for (const [workspaceUri, context] of this.contexts) {
 			if (!active.has(workspaceUri)) {

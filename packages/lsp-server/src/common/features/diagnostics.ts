@@ -21,6 +21,7 @@ import {
 	Posting,
 } from '../utils/balance-checker';
 import { BeancountOptionsManager } from '../utils/beancount-options';
+import { getClientConfiguration } from '../utils/client-configuration';
 import { globalEventBus, GlobalEvents } from '../utils/event-bus';
 import { validateExpression } from '../utils/expression-parser';
 import { Feature, RealBeancountManager } from './types';
@@ -938,11 +939,11 @@ export class DiagnosticsFeature implements Feature {
 			return cached;
 		}
 		const result: Partial<DiagnosticsConfig> = {};
-		const direct = await connection.workspace.getConfiguration({
+		const direct = await getClientConfiguration(connection, {
 			scopeUri,
 			section: 'beancount.diagnostics',
 		});
-		const legacy = await connection.workspace.getConfiguration({ scopeUri });
+		const legacy = await getClientConfiguration(connection, { scopeUri });
 		const diagnosticsSettings = {
 			...(legacy?.settings?.beancount?.diagnostics ?? {}),
 			...(legacy?.beancount?.diagnostics ?? {}),

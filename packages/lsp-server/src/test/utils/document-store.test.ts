@@ -21,6 +21,28 @@ describe('DocumentStore', () => {
 		vi.useRealTimers();
 	});
 
+	it('uses the legacy root URI and tracks workspace folder notifications', async () => {
+		const disposable = { dispose() {} };
+		const connection = {
+			onDidOpenTextDocument: () => disposable,
+			onDidChangeTextDocument: () => disposable,
+			onDidCloseTextDocument: () => disposable,
+			onWillSaveTextDocument: () => disposable,
+			onWillSaveTextDocumentWaitUntil: () => disposable,
+			onDidSaveTextDocument: () => disposable,
+		} as unknown as Connection;
+		const store = new DocumentStore(connection);
+		const parent = { uri: 'file:///ledger', name: 'ledger' };
+		const nested = { uri: 'file:///ledger/nested', name: 'nested' };
+		store.setInitializeParams({ processId: null, rootUri: parent.uri, capabilities: {} });
+
+		expect(store.workspaceFolders).toEqual([parent]);
+		store.updateWorkspaceFolders({ added: [nested], removed: [] });
+		expect(await store.getWorkspaceFolderFor(`${nested.uri}/accounts.bean`)).toEqual(nested);
+		store.updateWorkspaceFolders({ added: [], removed: [nested] });
+		expect(await store.getWorkspaceFolderFor(`${nested.uri}/accounts.bean`)).toEqual(parent);
+	});
+
 	it('debounces content changes independently for each document', async () => {
 		vi.useFakeTimers();
 

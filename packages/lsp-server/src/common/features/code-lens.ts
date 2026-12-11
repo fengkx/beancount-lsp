@@ -6,6 +6,7 @@ import type { SyntaxNode, Tree } from 'web-tree-sitter';
 import { asLspRange } from '../common';
 import { DocumentStore } from '../document-store';
 import { Trees } from '../trees';
+import { getClientConfiguration } from '../utils/client-configuration';
 import { globalEventBus, GlobalEvents } from '../utils/event-bus';
 import { getRecoverableTopLevelNodes } from '../utils/top-level-nodes';
 import { Feature, RealBeancountManager } from './types';
@@ -27,6 +28,10 @@ export class CodeLensFeature implements Feature {
 		private readonly beanMgr?: RealBeancountManager,
 		private readonly refreshSupport = false,
 	) {}
+
+	getCapabilities(): lsp.ServerCapabilities {
+		return { codeLensProvider: { resolveProvider: true } };
+	}
 
 	register(connection: lsp.Connection): void {
 		this.connection = connection;
@@ -113,7 +118,7 @@ export class CodeLensFeature implements Feature {
 		let codeLensConfig = this.codeLensConfigs.get(document.uri);
 		if (!codeLensConfig) {
 			if (this.connection) {
-				const config = await this.connection.workspace.getConfiguration({
+				const config = await getClientConfiguration(this.connection, {
 					scopeUri: document.uri,
 					section: 'beanLsp.codeLens',
 				});

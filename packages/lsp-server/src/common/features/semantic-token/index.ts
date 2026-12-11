@@ -7,8 +7,7 @@ import {
 	SemanticTokensEdit,
 	SemanticTokensParams,
 	SemanticTokensRangeParams,
-	SemanticTokensRegistrationOptions,
-	SemanticTokensRegistrationType,
+	ServerCapabilities,
 } from 'vscode-languageserver';
 import type Parser from 'web-tree-sitter';
 import type { Tree } from 'web-tree-sitter';
@@ -252,14 +251,17 @@ export class SemanticTokenFeature implements Feature {
 	private resultSeq = 0;
 
 	constructor(private readonly documents: DocumentStore, private readonly trees: Trees) {}
-	register(connection: Connection): void {
-		const semanticTokensRegistrationOptions: SemanticTokensRegistrationOptions = {
-			documentSelector: [{ language: 'beancount' }],
-			legend: { tokenModifiers: TOKEN_MODIFIERS, tokenTypes: TOKEN_TYPES },
-			full: { delta: true },
-			range: true,
+	getCapabilities(): ServerCapabilities {
+		return {
+			semanticTokensProvider: {
+				legend: { tokenModifiers: TOKEN_MODIFIERS, tokenTypes: TOKEN_TYPES },
+				full: { delta: true },
+				range: true,
+			},
 		};
-		connection.client.register(SemanticTokensRegistrationType.type, semanticTokensRegistrationOptions);
+	}
+
+	register(connection: Connection): void {
 		connection.languages.semanticTokens.on(this.provideSemanticToken.bind(this));
 		connection.languages.semanticTokens.onDelta(this.provideSemanticTokenDelta.bind(this));
 		connection.languages.semanticTokens.onRange(this.provideSemanticTokenRange.bind(this));
@@ -379,9 +381,10 @@ export class SemanticTokenFeature implements Feature {
 				return { resultId: state.resultId, edits: [] };
 			}
 			if (incrementalEdit) {
-				const edits = incrementalEdit.deleteCount === 0 && (!incrementalEdit.data || incrementalEdit.data.length === 0)
-					? []
-					: [incrementalEdit];
+				const edits =
+					incrementalEdit.deleteCount === 0 && (!incrementalEdit.data || incrementalEdit.data.length === 0)
+						? []
+						: [incrementalEdit];
 				return { resultId: state.resultId, edits };
 			}
 			return {

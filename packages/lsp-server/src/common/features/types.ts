@@ -1,9 +1,10 @@
 import type { BeancountRuntimeStatusParams } from '@bean-lsp/shared';
-import { Connection } from 'vscode-languageserver';
+import { Connection, ServerCapabilities } from 'vscode-languageserver';
 import { DocumentStore } from '../document-store';
 import type { RuntimeInputMode, SnapshotResult, SourceRevision } from '../ledger/snapshots';
 
 export interface Feature {
+	getCapabilities?(): ServerCapabilities;
 	register(connection: Connection): unknown;
 }
 

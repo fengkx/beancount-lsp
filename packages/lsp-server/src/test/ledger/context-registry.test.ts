@@ -20,7 +20,6 @@ describe('LedgerContextRegistry', () => {
 		];
 		let watchedHandler: ((event: { changes: never[] }) => void) | undefined;
 		const connection = {
-			workspace: { getWorkspaceFolders: () => Promise.resolve(folders) },
 			onDidChangeWatchedFiles(handler: typeof watchedHandler) {
 				watchedHandler = handler;
 				return { dispose() {} };
@@ -33,6 +32,7 @@ describe('LedgerContextRegistry', () => {
 			['file:///repo/nested/main.bean', ''],
 		]);
 		const documents = {
+			workspaceFolders: folders,
 			refetchBeanFiles: () => Promise.resolve(),
 			getMainBeanFileUriFor: (scope: string) => Promise.resolve(`${scope}/main.bean`),
 			getBeanFilesFor: (scope: string) => [`${scope}/main.bean`],

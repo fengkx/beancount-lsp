@@ -1,11 +1,5 @@
 import { Logger } from '@bean-lsp/shared';
-import {
-	Connection,
-	FoldingRange,
-	FoldingRangeParams,
-	FoldingRangeRegistrationOptions,
-	FoldingRangeRequest,
-} from 'vscode-languageserver';
+import { Connection, FoldingRange, FoldingRangeParams, ServerCapabilities } from 'vscode-languageserver';
 import type Parser from 'web-tree-sitter';
 import { DocumentStore } from '../document-store';
 import { TreeDelta, Trees } from '../trees';
@@ -38,7 +32,6 @@ function collectFoldingFromNode(node: Parser.SyntaxNode, out: FoldingRange[]): v
 				node.endPosition.row,
 				node.startPosition.column,
 				node.endPosition.column,
-				'folding',
 			),
 		);
 		return;
@@ -63,11 +56,11 @@ export class FoldingRangeFeature implements Feature {
 	constructor(private readonly _documents: DocumentStore, private readonly _trees: Trees) {
 	}
 
+	getCapabilities(): ServerCapabilities {
+		return { foldingRangeProvider: true };
+	}
+
 	register(connection: Connection): void {
-		const registerOptions: FoldingRangeRegistrationOptions = {
-			documentSelector: [{ language: 'beancount' }],
-		};
-		connection.client.register(FoldingRangeRequest.type, registerOptions);
 		connection.onFoldingRanges(this.provideFoldingRanges.bind(this));
 		this._documents.onDidClose(e => {
 			this.uriCache.delete(e.document.uri);
@@ -126,7 +119,6 @@ export class FoldingRangeFeature implements Feature {
 						r.endLine + delta.lineDelta,
 						r.startCharacter,
 						r.endCharacter,
-						r.kind,
 					),
 			);
 		}

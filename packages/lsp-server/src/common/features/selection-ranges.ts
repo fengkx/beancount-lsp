@@ -5,13 +5,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import {
-	Connection,
-	SelectionRange,
-	SelectionRangeParams,
-	SelectionRangeRegistrationOptions,
-	SelectionRangeRequest,
-} from 'vscode-languageserver';
+import { Connection, SelectionRange, SelectionRangeParams, ServerCapabilities } from 'vscode-languageserver';
 import type Parser from 'web-tree-sitter';
 import { asLspRange } from '../common';
 import { DocumentStore } from '../document-store';
@@ -21,11 +15,11 @@ import { Feature } from './types';
 export class SelectionRangesFeature implements Feature {
 	constructor(private _documents: DocumentStore, private _trees: Trees) {}
 
+	getCapabilities(): ServerCapabilities {
+		return { selectionRangeProvider: true };
+	}
+
 	register(connection: Connection) {
-		const registerOptions: SelectionRangeRegistrationOptions = {
-			documentSelector: [{ language: 'beancount' }],
-		};
-		connection.client.register(SelectionRangeRequest.type, registerOptions);
 		connection.onSelectionRanges(this.provideSelectionRanges);
 	}
 
