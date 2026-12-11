@@ -1,6 +1,7 @@
 import { Logger } from '@bean-lsp/shared';
 import { LANGUAGE_ID } from '@bean-lsp/shared/constraint/language';
 import {
+	ClientCapabilities,
 	Connection,
 	LinkedEditingRangeParams,
 	LinkedEditingRangeRequest,
@@ -20,12 +21,19 @@ const TAG_WORD_PATTERN = '#[A-Za-z0-9\\-_/.]+';
 const LOG_PREFIX = '[linked-editing]';
 
 export class LinkedEditingRangeFeature implements Feature {
+	private readonly useDynamicRegistration: boolean;
+
 	constructor(
 		private readonly documents: DocumentStore,
 		private readonly trees: Trees,
-	) {}
+		clientCapabilities?: ClientCapabilities,
+	) {
+		this.useDynamicRegistration =
+			clientCapabilities?.textDocument?.linkedEditingRange?.dynamicRegistration === true;
+	}
 
 	getCapabilities(): ServerCapabilities {
+		if (this.useDynamicRegistration) return {};
 		return { linkedEditingRangeProvider: true };
 	}
 
@@ -35,8 +43,9 @@ export class LinkedEditingRangeFeature implements Feature {
 		});
 	}
 
-	register(connection: Connection): void {
+	register(connection: Connection) {
 		connection.onRequest(LinkedEditingRangeRequest.type, this.provideLinkedEditingRanges.bind(this));
+		return this.useDynamicRegistration ? this.registerDynamically(connection) : undefined;
 	}
 
 	private async provideLinkedEditingRanges(

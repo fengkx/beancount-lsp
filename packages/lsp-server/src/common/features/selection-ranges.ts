@@ -7,6 +7,7 @@
 
 import { LANGUAGE_ID } from '@bean-lsp/shared/constraint/language';
 import {
+	ClientCapabilities,
 	Connection,
 	SelectionRange,
 	SelectionRangeParams,
@@ -20,9 +21,18 @@ import { Trees } from '../trees';
 import { Feature } from './types';
 
 export class SelectionRangesFeature implements Feature {
-	constructor(private _documents: DocumentStore, private _trees: Trees) {}
+	private readonly useDynamicRegistration: boolean;
+
+	constructor(
+		private _documents: DocumentStore,
+		private _trees: Trees,
+		clientCapabilities?: ClientCapabilities,
+	) {
+		this.useDynamicRegistration = clientCapabilities?.textDocument?.selectionRange?.dynamicRegistration === true;
+	}
 
 	getCapabilities(): ServerCapabilities {
+		if (this.useDynamicRegistration) return {};
 		return { selectionRangeProvider: true };
 	}
 
@@ -34,6 +44,7 @@ export class SelectionRangesFeature implements Feature {
 
 	register(connection: Connection) {
 		connection.onSelectionRanges(this.provideSelectionRanges);
+		return this.useDynamicRegistration ? this.registerDynamically(connection) : undefined;
 	}
 
 	provideSelectionRanges = async (params: SelectionRangeParams): Promise<SelectionRange[]> => {

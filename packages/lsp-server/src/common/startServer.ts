@@ -137,17 +137,17 @@ export function startServer(
 		// 创建PriceMap实例
 		const priceMap = new PriceMap(symbolIndex, trees, documents);
 
-		features.push(new SemanticTokenFeature(documents, trees));
+		features.push(new SemanticTokenFeature(documents, trees, params.capabilities));
 		features.push(new CompletionFeature(documents, trees, symbolIndex));
-		features.push(new SelectionRangesFeature(documents, trees));
+		features.push(new SelectionRangesFeature(documents, trees, params.capabilities));
 		features.push(new DefinitionFeature(documents, trees, symbolIndex));
 		features.push(new ReferencesFeature(documents, trees, symbolIndex));
-		features.push(new FoldingRangeFeature(documents, trees));
+		features.push(new FoldingRangeFeature(documents, trees, params.capabilities));
 		features.push(new RenameFeature(documents, trees, symbolIndex));
 		features.push(new DocumentSymbolsFeature(documents, trees));
 		features.push(new DocumentLinksFeature(documents, trees));
 		features.push(new FormatterFeature(documents, trees));
-		features.push(new LinkedEditingRangeFeature(documents, trees));
+		features.push(new LinkedEditingRangeFeature(documents, trees, params.capabilities));
 
 		if (typeof beanMgrFactory === 'function') {
 			beanMgr = new ContextualBeancountManager(connection, documents, contextRegistry, beanMgrFactory);
@@ -248,7 +248,9 @@ export function startServer(
 
 	connection.onInitialized(async () => {
 		for (const feature of features) {
-			feature.register(connection);
+			void Promise.resolve(feature.register(connection)).catch(error => {
+				serverLogger.warn(`Failed to register ${feature.constructor.name}: ${String(error)}`);
+			});
 		}
 
 		// Relay runtime status changes before any manager initialization so the
