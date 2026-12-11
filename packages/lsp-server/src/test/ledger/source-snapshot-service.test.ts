@@ -41,6 +41,21 @@ describe('SourceSnapshotService', () => {
 		expect(snapshot.reachableUris.has(unreachable)).toBe(false);
 	});
 
+	it('resolves includes when discovered files use a different URI encoding from the workspace', async () => {
+		const root = 'file:///c%3A/a%2Bb';
+		const main = 'file:///C:/a+b/main.bean';
+		const included = 'file:///C:/a+b/accounts.bean';
+		const documents = new SnapshotDocumentStore();
+		documents.set(main, 'include "accounts.bean"\n');
+		documents.set(included, '2000-01-01 open Assets:Cash\n');
+
+		const service = new SourceSnapshotService(documents as never, root, main);
+		const snapshot = await service.reset([main, included]);
+
+		expect(snapshot.reachableUris).toEqual(new Set([main, included]));
+		expect(snapshot.includeGraph.unresolved.size).toBe(0);
+	});
+
 	it('increments revision and publishes the new editor content', async () => {
 		const root = 'file:///ledger';
 		const main = `${root}/main.bean`;

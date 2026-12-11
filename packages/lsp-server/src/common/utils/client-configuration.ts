@@ -12,7 +12,7 @@ export function initializeClientConfiguration(connection: Connection, canPull: b
 
 export function updateClientConfiguration(connection: Connection, settings: unknown): void {
 	const configuration = configurations.get(connection);
-	if (configuration && isSettings(settings)) configuration.settings = settings;
+	if (configuration) configuration.settings = isSettings(settings) ? settings : {};
 }
 
 export async function getClientConfiguration(connection: Connection, item: ConfigurationItem) {
@@ -21,6 +21,7 @@ export async function getClientConfiguration(connection: Connection, item: Confi
 		try {
 			const result = await connection.workspace.getConfiguration(item);
 			if (result && typeof result === 'object' && !Array.isArray(result)) return result;
+			return {};
 		} catch (error) {
 			if (!configuration) throw error;
 			connection.console.warn(`Failed to read workspace configuration: ${String(error)}`);

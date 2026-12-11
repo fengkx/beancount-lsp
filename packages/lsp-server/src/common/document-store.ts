@@ -16,6 +16,7 @@ import { TextDocument } from 'vscode-languageserver-textdocument';
 import { URI, Utils as UriUtils } from 'vscode-uri';
 import type Parser from 'web-tree-sitter';
 import { getClientConfiguration } from './utils/client-configuration';
+import { isUriWithin, normalizeUri } from './utils/workspace-uri';
 
 export interface TextDocumentChange2 {
 	document: TextDocument;
@@ -207,7 +208,7 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 	public setInitializeParams(initializeParams: InitializeParams) {
 		this._initializeParams = initializeParams;
 		this._workspaceFolders = initializeParams.workspaceFolders ?? [];
-		if (initializeParams.workspaceFolders === undefined && initializeParams.rootUri) {
+		if (this._workspaceFolders.length === 0 && initializeParams.rootUri) {
 			const uri = initializeParams.rootUri;
 			this._workspaceFolders = [{ uri, name: UriUtils.basename(URI.parse(uri)) }];
 		}
@@ -247,7 +248,7 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 			workspaceFolder ? { workspaceUri: workspaceFolder.uri } : undefined,
 		);
 		this._beanFiles = workspaceFolder
-			? files.filter(uri => this.isUriWithin(uri, workspaceFolder.uri))
+			? files.filter(uri => isUriWithin(uri, workspaceFolder.uri))
 			: files;
 	}
 
@@ -261,7 +262,7 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 	}
 
 	getBeanFilesFor(workspaceUri: string): string[] {
-		return this._beanFiles.filter(uri => this.isUriWithin(uri, workspaceUri));
+		return this._beanFiles.filter(uri => isUriWithin(uri, workspaceUri));
 	}
 
 	private override get(uri: string): TextDocument | undefined {
@@ -320,8 +321,8 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 			return workspace.length === 1 ? workspace[0]! : null;
 		}
 		return workspace
-			.filter(folder => this.isUriWithin(scopeUri, folder.uri))
-			.sort((left, right) => right.uri.length - left.uri.length)[0] ?? null;
+			.filter(folder => isUriWithin(scopeUri, folder.uri))
+			.sort((left, right) => normalizeUri(right.uri).length - normalizeUri(left.uri).length)[0] ?? null;
 	}
 
 	public async getMainBeanFileUriFor(scopeUri?: string): Promise<string | null> {
@@ -334,19 +335,15 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 			? config.mainBeanFile
 			: undefined;
 		const mainUri = UriUtils.joinPath(URI.parse(rootUri), mainFile ?? 'main.bean').toString();
-		if (!mainFile && !this._beanFiles.includes(mainUri) && !this.isOpen(mainUri)) {
-			return null;
-		}
+		if (this.isOpen(mainUri)) return mainUri;
+		const openMainUri = this.all().find(document => normalizeUri(document.uri) === mainUri)?.uri;
+		if (openMainUri) return openMainUri;
 
-		return mainUri;
+		if (this._beanFiles.includes(mainUri)) return mainUri;
+		return this._beanFiles.find(uri => normalizeUri(uri) === mainUri) ?? (mainFile ? mainUri : null);
 	}
 
 	public async getMainBeanFileUri(): Promise<string | null> {
 		return this.getMainBeanFileUriFor();
-	}
-
-	private isUriWithin(candidate: string, parent: string): boolean {
-		const normalizedParent = parent.endsWith('/') ? parent : `${parent}/`;
-		return candidate === parent || candidate.startsWith(normalizedParent);
 	}
 }

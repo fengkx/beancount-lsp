@@ -13,6 +13,7 @@ import type { BeancountOptionsManager, SupportedOption } from '../utils/beancoun
 import { globalEventBus, GlobalEvents } from '../utils/event-bus';
 import type { SwrOptions } from '../utils/swr';
 import { getRecoverableTopLevelNodes } from '../utils/top-level-nodes';
+import { isUriWithin, normalizeUri } from '../utils/workspace-uri';
 import { createAsciiFilterText, createFilterString } from './filter-text-utils';
 
 type SymbolTypeValue = typeof SymbolType[keyof typeof SymbolType];
@@ -225,16 +226,15 @@ export class SymbolIndex {
 	) {}
 
 	setWorkspaceFolders(workspaceUris: readonly string[]): void {
-		this.workspaceUris = [...workspaceUris].sort((left, right) => right.length - left.length);
+		this.workspaceUris = [...workspaceUris].sort((left, right) =>
+			normalizeUri(right).length - normalizeUri(left).length
+		);
 		this.invalidateAllAggregates();
 		this.notifyPricesChanged(null);
 	}
 
 	getWorkspaceForUri(uri: string): string | undefined {
-		return this.workspaceUris.find(workspaceUri => {
-			const root = workspaceUri.endsWith('/') ? workspaceUri : `${workspaceUri}/`;
-			return uri === workspaceUri || uri.startsWith(root);
-		});
+		return this.workspaceUris.find(workspaceUri => isUriWithin(uri, workspaceUri));
 	}
 
 	findAsync(query: Record<string, unknown>, scopeUri?: string): Promise<SymbolInfo[]> {

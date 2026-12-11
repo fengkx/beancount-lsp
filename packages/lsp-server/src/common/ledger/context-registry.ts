@@ -1,8 +1,8 @@
 import { Logger } from '@bean-lsp/shared';
 import { Connection, FileChangeType, WorkspaceFolder } from 'vscode-languageserver';
-import { URI } from 'vscode-uri';
 import { DocumentStore } from '../document-store';
 import { onDidChangeWatchedFiles } from '../utils/watched-files';
+import { isUriWithin, normalizeUri } from '../utils/workspace-uri';
 import { SourceSnapshotService } from './source-snapshot-service';
 
 export interface LedgerSourceContext {
@@ -52,8 +52,10 @@ export class LedgerContextRegistry {
 
 	forDocument(uri: string): LedgerSourceContext | null {
 		return [...this.contexts.values()]
-			.filter(context => this.isUriWithin(uri, context.workspace.uri))
-			.sort((left, right) => right.workspace.uri.length - left.workspace.uri.length)[0] ?? null;
+			.filter(context => isUriWithin(uri, context.workspace.uri))
+			.sort((left, right) =>
+				normalizeUri(right.workspace.uri).length - normalizeUri(left.workspace.uri).length
+			)[0] ?? null;
 	}
 
 	forWorkspace(workspaceUri: string): LedgerSourceContext | null {
@@ -62,8 +64,12 @@ export class LedgerContextRegistry {
 
 	private async createOrReplaceContext(folder: WorkspaceFolder): Promise<void> {
 		const mainFileUri = await this.documents.getMainBeanFileUriFor(folder.uri);
-		if (!mainFileUri) return;
 		const existing = this.contexts.get(folder.uri);
+		if (!mainFileUri) {
+			existing?.sources.dispose();
+			this.contexts.delete(folder.uri);
+			return;
+		}
 		if (existing?.mainFileUri === mainFileUri) {
 			await existing.sources.reset(this.documents.getBeanFilesFor(folder.uri));
 			return;
@@ -113,17 +119,6 @@ export class LedgerContextRegistry {
 
 	private updateFromDocument(uri: string, text: string, version: number): void {
 		this.forDocument(uri)?.sources.update(uri, text, version, 'open-buffer');
-	}
-
-	private isUriWithin(candidate: string, parent: string): boolean {
-		try {
-			const candidateUri = URI.parse(candidate).toString();
-			const parentUri = URI.parse(parent).toString();
-			const normalizedParent = parentUri.endsWith('/') ? parentUri : `${parentUri}/`;
-			return candidateUri === parentUri || candidateUri.startsWith(normalizedParent);
-		} catch {
-			return false;
-		}
 	}
 
 	dispose(): void {

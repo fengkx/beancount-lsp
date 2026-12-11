@@ -1,6 +1,7 @@
 import { Emitter, Event } from 'vscode-languageserver';
 import { URI, Utils as UriUtils } from 'vscode-uri';
 import { DocumentStore } from '../document-store';
+import { isUriWithin, normalizeUri } from '../utils/workspace-uri';
 import {
 	createLedgerContextId,
 	IncludeGraph,
@@ -149,14 +150,19 @@ export class SourceSnapshotService {
 	private buildIncludeGraph(): IncludeGraph {
 		const edges = new Map<string, ReadonlySet<string>>();
 		const unresolved = new Map<string, readonly string[]>();
+		let sourceUris: Map<string, string> | undefined;
 		for (const uri of this.files.keys()) {
 			const targets = new Set<string>();
 			const missing: string[] = [];
 			const rawIncludes = this.rawIncludesByUri.get(uri) ?? EMPTY_INCLUDES;
 			for (let i = 0; i < rawIncludes.length; i++) {
 				const raw = rawIncludes[i]!;
-				const resolved = this.resolveInclude(uri, raw);
-				if (resolved && this.files.has(resolved)) targets.add(resolved);
+				let target = this.resolveInclude(uri, raw) ?? undefined;
+				if (target && !this.files.has(target)) {
+					sourceUris ??= new Map([...this.files.keys()].map(uri => [normalizeUri(uri), uri]));
+					target = sourceUris.get(target);
+				}
+				if (target) targets.add(target);
 				else missing.push(raw);
 			}
 			edges.set(uri, targets);
@@ -189,8 +195,7 @@ export class SourceSnapshotService {
 	}
 
 	private isManagedBeanFile(uri: string): boolean {
-		const parent = this.workspaceUri.endsWith('/') ? this.workspaceUri : `${this.workspaceUri}/`;
-		return (uri === this.workspaceUri || uri.startsWith(parent))
+		return isUriWithin(uri, this.workspaceUri)
 			&& (uri.endsWith('.bean') || uri.endsWith('.beancount'));
 	}
 

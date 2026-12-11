@@ -16,31 +16,86 @@ vi.mock('@bean-lsp/shared', () => ({
 
 import { DocumentStore } from '../../common/document-store';
 
+function createWorkspaceStore(files: string[] = []) {
+	const disposable = { dispose() {} };
+	const onDidOpenTextDocument = vi.fn((_handler: (params: DidOpenTextDocumentParams) => void) => disposable);
+	const connection = {
+		onDidOpenTextDocument,
+		onDidChangeTextDocument: () => disposable,
+		onDidCloseTextDocument: () => disposable,
+		onWillSaveTextDocument: () => disposable,
+		onWillSaveTextDocumentWaitUntil: () => disposable,
+		onDidSaveTextDocument: () => disposable,
+		workspace: { getConfiguration: vi.fn().mockResolvedValue(null) },
+	} as unknown as Connection;
+	class WorkspaceStore extends DocumentStore {
+		protected override fallbackListBeanFiles(): Promise<string[]> {
+			return Promise.resolve(files);
+		}
+	}
+	const store = new WorkspaceStore(connection);
+	return { store, didOpen: onDidOpenTextDocument.mock.calls[0]![0] };
+}
+
 describe('DocumentStore', () => {
 	afterEach(() => {
 		vi.useRealTimers();
 	});
 
-	it('uses the legacy root URI and tracks workspace folder notifications', async () => {
-		const disposable = { dispose() {} };
-		const connection = {
-			onDidOpenTextDocument: () => disposable,
-			onDidChangeTextDocument: () => disposable,
-			onDidCloseTextDocument: () => disposable,
-			onWillSaveTextDocument: () => disposable,
-			onWillSaveTextDocumentWaitUntil: () => disposable,
-			onDidSaveTextDocument: () => disposable,
-		} as unknown as Connection;
-		const store = new DocumentStore(connection);
-		const parent = { uri: 'file:///ledger', name: 'ledger' };
-		const nested = { uri: 'file:///ledger/nested', name: 'nested' };
-		store.setInitializeParams({ processId: null, rootUri: parent.uri, capabilities: {} });
+	it.each([{ folders: undefined }, { folders: null }, { folders: [] }])(
+		'uses the legacy root URI and tracks workspace folder notifications for $folders',
+		async ({ folders }) => {
+			const { store } = createWorkspaceStore();
+			const parent = { uri: 'file:///ledger', name: 'ledger' };
+			const nested = { uri: 'file:///ledger/nested', name: 'nested' };
+			store.setInitializeParams({
+				processId: null,
+				rootUri: parent.uri,
+				workspaceFolders: folders,
+				capabilities: {},
+			});
 
-		expect(store.workspaceFolders).toEqual([parent]);
-		store.updateWorkspaceFolders({ added: [nested], removed: [] });
-		expect(await store.getWorkspaceFolderFor(`${nested.uri}/accounts.bean`)).toEqual(nested);
-		store.updateWorkspaceFolders({ added: [], removed: [nested] });
-		expect(await store.getWorkspaceFolderFor(`${nested.uri}/accounts.bean`)).toEqual(parent);
+			expect(store.workspaceFolders).toEqual([parent]);
+			store.updateWorkspaceFolders({ added: [nested], removed: [] });
+			expect(await store.getWorkspaceFolderFor(`${nested.uri}/accounts.bean`)).toEqual(nested);
+			store.updateWorkspaceFolders({ added: [], removed: [nested] });
+			expect(await store.getWorkspaceFolderFor(`${nested.uri}/accounts.bean`)).toEqual(parent);
+		},
+	);
+
+	it('uses explicit workspace folders in preference to the legacy root URI', () => {
+		const { store } = createWorkspaceStore();
+		const folder = { uri: 'file:///workspace', name: 'workspace' };
+		store.setInitializeParams({
+			processId: null,
+			rootUri: 'file:///legacy',
+			workspaceFolders: [folder],
+			capabilities: {},
+		});
+		expect(store.workspaceFolders).toEqual([folder]);
+	});
+
+	it.each([
+		['file:///c%3A/ledger', 'file:///C:/ledger'],
+		['file:///tmp/ledger%402026', 'file:///tmp/ledger@2026'],
+		['file:///tmp/a%2Bb', 'file:///tmp/a+b'],
+		['file:///tmp/a%20%281%29', 'file:///tmp/a%20(1)'],
+	])('finds a default main ledger when %s and %s identify the same folder', async (rootUri, fileRoot) => {
+		const uri = `${fileRoot}/main.bean`;
+		const initializeParams = { processId: null, rootUri, capabilities: {} };
+		const { store: diskStore } = createWorkspaceStore([uri]);
+		diskStore.setInitializeParams(initializeParams);
+		await diskStore.refetchBeanFiles();
+		expect(diskStore.getBeanFilesFor(rootUri)).toEqual([uri]);
+		expect(await diskStore.getMainBeanFileUriFor(uri)).toBe(uri);
+
+		const { store: editorStore, didOpen } = createWorkspaceStore();
+		editorStore.setInitializeParams(initializeParams);
+		expect(await editorStore.getMainBeanFileUri()).toBeNull();
+		didOpen({ textDocument: { uri, languageId: 'beancount', version: 1, text: '; unsaved' } });
+		const mainUri = await editorStore.getMainBeanFileUriFor(uri);
+		expect(mainUri).toBe(uri);
+		expect((await editorStore.retrieve(mainUri!)).getText()).toBe('; unsaved');
 	});
 
 	it('debounces content changes independently for each document', async () => {
