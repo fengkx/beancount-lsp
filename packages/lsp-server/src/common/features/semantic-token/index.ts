@@ -1,12 +1,15 @@
 import { TOKEN_MODIFIERS, TOKEN_TYPES, TokenTypes } from '@bean-lsp/shared';
+import { LANGUAGE_ID } from '@bean-lsp/shared/constraint/language';
 import {
 	Connection,
 	SemanticTokens,
 	SemanticTokensDelta,
 	SemanticTokensDeltaParams,
 	SemanticTokensEdit,
+	SemanticTokensOptions,
 	SemanticTokensParams,
 	SemanticTokensRangeParams,
+	SemanticTokensRegistrationType,
 	ServerCapabilities,
 } from 'vscode-languageserver';
 import type Parser from 'web-tree-sitter';
@@ -22,6 +25,12 @@ import {
 	sortAndPackAbsTokens,
 	TOKEN_STRIDE,
 } from './token-builder';
+
+const semanticTokensOptions: SemanticTokensOptions = {
+	legend: { tokenModifiers: TOKEN_MODIFIERS, tokenTypes: TOKEN_TYPES },
+	full: { delta: true },
+	range: true,
+};
 
 const DEFINITION_MODIFIER = 1 << TOKEN_MODIFIERS.indexOf('definition');
 
@@ -252,13 +261,14 @@ export class SemanticTokenFeature implements Feature {
 
 	constructor(private readonly documents: DocumentStore, private readonly trees: Trees) {}
 	getCapabilities(): ServerCapabilities {
-		return {
-			semanticTokensProvider: {
-				legend: { tokenModifiers: TOKEN_MODIFIERS, tokenTypes: TOKEN_TYPES },
-				full: { delta: true },
-				range: true,
-			},
-		};
+		return { semanticTokensProvider: semanticTokensOptions };
+	}
+
+	registerDynamically(connection: Connection) {
+		return connection.client.register(SemanticTokensRegistrationType.type, {
+			...semanticTokensOptions,
+			documentSelector: [{ language: LANGUAGE_ID }],
+		});
 	}
 
 	register(connection: Connection): void {

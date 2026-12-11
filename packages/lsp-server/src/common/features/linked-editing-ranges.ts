@@ -1,4 +1,5 @@
 import { Logger } from '@bean-lsp/shared';
+import { LANGUAGE_ID } from '@bean-lsp/shared/constraint/language';
 import {
 	Connection,
 	LinkedEditingRangeParams,
@@ -26,6 +27,12 @@ export class LinkedEditingRangeFeature implements Feature {
 
 	getCapabilities(): ServerCapabilities {
 		return { linkedEditingRangeProvider: true };
+	}
+
+	registerDynamically(connection: Connection) {
+		return connection.client.register(LinkedEditingRangeRequest.type, {
+			documentSelector: [{ language: LANGUAGE_ID }],
+		});
 	}
 
 	register(connection: Connection): void {

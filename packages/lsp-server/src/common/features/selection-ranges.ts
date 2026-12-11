@@ -5,7 +5,14 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { Connection, SelectionRange, SelectionRangeParams, ServerCapabilities } from 'vscode-languageserver';
+import { LANGUAGE_ID } from '@bean-lsp/shared/constraint/language';
+import {
+	Connection,
+	SelectionRange,
+	SelectionRangeParams,
+	SelectionRangeRequest,
+	ServerCapabilities,
+} from 'vscode-languageserver';
 import type Parser from 'web-tree-sitter';
 import { asLspRange } from '../common';
 import { DocumentStore } from '../document-store';
@@ -17,6 +24,12 @@ export class SelectionRangesFeature implements Feature {
 
 	getCapabilities(): ServerCapabilities {
 		return { selectionRangeProvider: true };
+	}
+
+	registerDynamically(connection: Connection) {
+		return connection.client.register(SelectionRangeRequest.type, {
+			documentSelector: [{ language: LANGUAGE_ID }],
+		});
 	}
 
 	register(connection: Connection) {

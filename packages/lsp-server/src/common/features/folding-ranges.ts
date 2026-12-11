@@ -1,5 +1,12 @@
 import { Logger } from '@bean-lsp/shared';
-import { Connection, FoldingRange, FoldingRangeParams, ServerCapabilities } from 'vscode-languageserver';
+import { LANGUAGE_ID } from '@bean-lsp/shared/constraint/language';
+import {
+	Connection,
+	FoldingRange,
+	FoldingRangeParams,
+	FoldingRangeRequest,
+	ServerCapabilities,
+} from 'vscode-languageserver';
 import type Parser from 'web-tree-sitter';
 import { DocumentStore } from '../document-store';
 import { TreeDelta, Trees } from '../trees';
@@ -58,6 +65,12 @@ export class FoldingRangeFeature implements Feature {
 
 	getCapabilities(): ServerCapabilities {
 		return { foldingRangeProvider: true };
+	}
+
+	registerDynamically(connection: Connection) {
+		return connection.client.register(FoldingRangeRequest.type, {
+			documentSelector: [{ language: LANGUAGE_ID }],
+		});
 	}
 
 	register(connection: Connection): void {
