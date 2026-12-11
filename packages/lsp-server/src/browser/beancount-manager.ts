@@ -13,6 +13,7 @@ import {
 	RealBeancountManager,
 	RuntimeEvaluationState,
 } from '../common/features/types';
+import { getClientConfiguration } from '../common/utils/client-configuration';
 import { globalEventBus, GlobalEvents, LedgerContextEvent } from '../common/utils/event-bus';
 import { SubaccountBalanceIndex } from '../common/utils/subaccount-index';
 import { onDidChangeWatchedFiles } from '../common/utils/watched-files';
@@ -172,7 +173,7 @@ class BeancountBrowserManager implements RealBeancountManager {
 	private async refreshConfiguration(): Promise<void> {
 		// Use mainFile as scopeUri if available, otherwise undefined
 		const scopeUri = this.mainFile ?? undefined;
-		const config = await this.connection.workspace.getConfiguration({
+		const config = await getClientConfiguration(this.connection, {
 			scopeUri,
 			section: 'beanLsp',
 		});

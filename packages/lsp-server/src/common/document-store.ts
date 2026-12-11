@@ -10,10 +10,13 @@ import {
 	TextDocumentContentChangeEvent,
 	TextDocuments,
 	WorkspaceFolder,
+	WorkspaceFoldersChangeEvent,
 } from 'vscode-languageserver';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { URI, Utils as UriUtils } from 'vscode-uri';
 import type Parser from 'web-tree-sitter';
+import { getClientConfiguration } from './utils/client-configuration';
+import { isUriWithin, normalizeUri } from './utils/workspace-uri';
 
 export interface TextDocumentChange2 {
 	document: TextDocument;
@@ -49,6 +52,7 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 	readonly onDidChangeContent2: Event<TextDocumentChange2> = this._onDidChangeContent2.event;
 
 	private _beanFiles: string[] = [];
+	private _workspaceFolders: WorkspaceFolder[] = [];
 	private _initializeParams: InitializeParams | undefined;
 
 	private logger = new Logger('DocumentStore');
@@ -203,6 +207,22 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 
 	public setInitializeParams(initializeParams: InitializeParams) {
 		this._initializeParams = initializeParams;
+		this._workspaceFolders = initializeParams.workspaceFolders ?? [];
+		if (this._workspaceFolders.length === 0 && initializeParams.rootUri) {
+			const uri = initializeParams.rootUri;
+			this._workspaceFolders = [{ uri, name: UriUtils.basename(URI.parse(uri)) }];
+		}
+	}
+
+	get workspaceFolders(): readonly WorkspaceFolder[] {
+		return this._workspaceFolders;
+	}
+
+	updateWorkspaceFolders(event: WorkspaceFoldersChangeEvent): void {
+		const folders = new Map(this._workspaceFolders.map(folder => [folder.uri, folder]));
+		for (const folder of event.removed) folders.delete(folder.uri);
+		for (const folder of event.added) folders.set(folder.uri, folder);
+		this._workspaceFolders = [...folders.values()];
 	}
 
 	private readonly _documentsCache = new LRUMap<string, TextDocument>(200);
@@ -213,7 +233,7 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 		if (!this._initializeParams?.capabilities?.customMessage?.[CustomMessages.ListBeanFile]) {
 			const folders = workspaceFolder
 				? [workspaceFolder]
-				: (this._initializeParams?.workspaceFolders ?? []);
+				: this.workspaceFolders;
 			if (folders.length === 0) {
 				this._beanFiles = [];
 				return;
@@ -228,7 +248,7 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 			workspaceFolder ? { workspaceUri: workspaceFolder.uri } : undefined,
 		);
 		this._beanFiles = workspaceFolder
-			? files.filter(uri => this.isUriWithin(uri, workspaceFolder.uri))
+			? files.filter(uri => isUriWithin(uri, workspaceFolder.uri))
 			: files;
 	}
 
@@ -242,7 +262,7 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 	}
 
 	getBeanFilesFor(workspaceUri: string): string[] {
-		return this._beanFiles.filter(uri => this.isUriWithin(uri, workspaceUri));
+		return this._beanFiles.filter(uri => isUriWithin(uri, workspaceUri));
 	}
 
 	private override get(uri: string): TextDocument | undefined {
@@ -292,26 +312,17 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 		return this._documentsCache.delete(uri);
 	}
 
-	private async getConfiguration(scopeUri?: string) {
-		const config = await this._connection.workspace.getConfiguration({
-			scopeUri,
-			section: 'beanLsp',
-		});
-		this.logger.info(config);
-		return config;
-	}
-
 	public async getWorkspaceFolderFor(scopeUri?: string): Promise<WorkspaceFolder | null> {
-		const workspace = await this._connection.workspace.getWorkspaceFolders();
-		if (!workspace || workspace.length === 0) {
+		const workspace = this.workspaceFolders;
+		if (workspace.length === 0) {
 			return null;
 		}
 		if (!scopeUri) {
 			return workspace.length === 1 ? workspace[0]! : null;
 		}
 		return workspace
-			.filter(folder => this.isUriWithin(scopeUri, folder.uri))
-			.sort((left, right) => right.uri.length - left.uri.length)[0] ?? null;
+			.filter(folder => isUriWithin(scopeUri, folder.uri))
+			.sort((left, right) => normalizeUri(right.uri).length - normalizeUri(left.uri).length)[0] ?? null;
 	}
 
 	public async getMainBeanFileUriFor(scopeUri?: string): Promise<string | null> {
@@ -319,26 +330,20 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 		if (!workspaceFolder) return null;
 		const rootUri = workspaceFolder.uri;
 
-		// Use workspace folder URI as scopeUri for configuration
-		const config = await this.getConfiguration(rootUri);
+		const config = await getClientConfiguration(this._connection, { scopeUri: rootUri, section: 'beanLsp' });
+		const mainFile = typeof config.mainBeanFile === 'string' && config.mainBeanFile
+			? config.mainBeanFile
+			: undefined;
+		const mainUri = UriUtils.joinPath(URI.parse(rootUri), mainFile ?? 'main.bean').toString();
+		if (this.isOpen(mainUri)) return mainUri;
+		const openMainUri = this.all().find(document => normalizeUri(document.uri) === mainUri)?.uri;
+		if (openMainUri) return openMainUri;
 
-		if (!config.mainBeanFile) {
-			this._connection!.window.showWarningMessage(
-				`Using default 'main.bean' as mainBeanFile, You should configure 'beanLsp.mainBeanFile'`,
-			);
-		}
-
-		const mainAbsPath = UriUtils.joinPath(URI.parse(rootUri), config.mainBeanFile ?? 'main.bean');
-
-		return mainAbsPath.toString() as string;
+		if (this._beanFiles.includes(mainUri)) return mainUri;
+		return this._beanFiles.find(uri => normalizeUri(uri) === mainUri) ?? (mainFile ? mainUri : null);
 	}
 
 	public async getMainBeanFileUri(): Promise<string | null> {
 		return this.getMainBeanFileUriFor();
-	}
-
-	private isUriWithin(candidate: string, parent: string): boolean {
-		const normalizedParent = parent.endsWith('/') ? parent : `${parent}/`;
-		return candidate === parent || candidate.startsWith(normalizedParent);
 	}
 }

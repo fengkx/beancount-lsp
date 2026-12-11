@@ -1,10 +1,12 @@
 import { Logger } from '@bean-lsp/shared';
+import { LANGUAGE_ID } from '@bean-lsp/shared/constraint/language';
 import {
+	ClientCapabilities,
 	Connection,
 	FoldingRange,
 	FoldingRangeParams,
-	FoldingRangeRegistrationOptions,
 	FoldingRangeRequest,
+	ServerCapabilities,
 } from 'vscode-languageserver';
 import type Parser from 'web-tree-sitter';
 import { DocumentStore } from '../document-store';
@@ -38,7 +40,6 @@ function collectFoldingFromNode(node: Parser.SyntaxNode, out: FoldingRange[]): v
 				node.endPosition.row,
 				node.startPosition.column,
 				node.endPosition.column,
-				'folding',
 			),
 		);
 		return;
@@ -60,18 +61,33 @@ export class FoldingRangeFeature implements Feature {
 	private readonly treeCache = new WeakMap<Parser.Tree, FoldingRange[]>();
 	private readonly uriCache = new Map<string, CachedFoldingState>();
 
-	constructor(private readonly _documents: DocumentStore, private readonly _trees: Trees) {
+	private readonly useDynamicRegistration: boolean;
+
+	constructor(
+		private readonly _documents: DocumentStore,
+		private readonly _trees: Trees,
+		clientCapabilities?: ClientCapabilities,
+	) {
+		this.useDynamicRegistration = clientCapabilities?.textDocument?.foldingRange?.dynamicRegistration === true;
 	}
 
-	register(connection: Connection): void {
-		const registerOptions: FoldingRangeRegistrationOptions = {
-			documentSelector: [{ language: 'beancount' }],
-		};
-		connection.client.register(FoldingRangeRequest.type, registerOptions);
+	getCapabilities(): ServerCapabilities {
+		if (this.useDynamicRegistration) return {};
+		return { foldingRangeProvider: true };
+	}
+
+	registerDynamically(connection: Connection) {
+		return connection.client.register(FoldingRangeRequest.type, {
+			documentSelector: [{ language: LANGUAGE_ID }],
+		});
+	}
+
+	register(connection: Connection) {
 		connection.onFoldingRanges(this.provideFoldingRanges.bind(this));
 		this._documents.onDidClose(e => {
 			this.uriCache.delete(e.document.uri);
 		});
+		return this.useDynamicRegistration ? this.registerDynamically(connection) : undefined;
 	}
 
 	private computeFullRanges(tree: Parser.Tree): FoldingRange[] {
@@ -126,7 +142,6 @@ export class FoldingRangeFeature implements Feature {
 						r.endLine + delta.lineDelta,
 						r.startCharacter,
 						r.endCharacter,
-						r.kind,
 					),
 			);
 		}

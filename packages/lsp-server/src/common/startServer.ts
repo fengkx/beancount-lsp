@@ -11,7 +11,7 @@ import {
 import { DocumentStore } from './document-store';
 import { CodeActionFeature } from './features/code-actions';
 import { CodeLensFeature } from './features/code-lens';
-import { CompletionFeature, triggerCharacters } from './features/completions';
+import { CompletionFeature } from './features/completions';
 import { DefinitionFeature } from './features/definitions';
 import { DiagnosticsFeature } from './features/diagnostics';
 import { DocumentLinksFeature } from './features/document-links';
@@ -36,6 +36,11 @@ import { LedgerContextRegistry } from './ledger/context-registry';
 import { ContextualBeancountManager } from './ledger/contextual-beancount-manager';
 import { registerCustomMessageHandlers } from './messages';
 import { BeancountOptionsManager } from './utils/beancount-options';
+import {
+	getClientConfiguration,
+	initializeClientConfiguration,
+	updateClientConfiguration,
+} from './utils/client-configuration';
 import { globalEventBus, GlobalEvents } from './utils/event-bus';
 import { onDidChangeWatchedFiles } from './utils/watched-files';
 export type StorageInstance<T> = Db<T>;
@@ -77,7 +82,7 @@ export function startServer(
 	console.error = connection.console.error.bind(connection.console);
 
 	// connection configurations
-	let hasConfigurationCapability: boolean = false;
+	let hasDynamicConfigurationRegistration = false;
 	let hasWorkspaceFolderCapability: boolean = false;
 	let hasInlayHintRefreshSupport: boolean = false;
 
@@ -94,46 +99,14 @@ export function startServer(
 		const result: InitializeResult = {
 			capabilities: {
 				textDocumentSync: TextDocumentSyncKind.Incremental,
-				// Tell the client that this server supports code completion.
-				completionProvider: {
-					resolveProvider: true,
-					triggerCharacters,
-				},
-				selectionRangeProvider: true,
-				// Add definition provider capability
-				definitionProvider: true,
-				// Add references provider capability
-				referencesProvider: true,
-				// Add rename provider capability
-				renameProvider: {
-					prepareProvider: true,
-				},
-				// Add document links provider capability
-				documentLinkProvider: {
-					resolveProvider: true,
-				},
-				// Add document symbol provider capability
-				documentSymbolProvider: true,
-				// Add hover provider capability
-				hoverProvider: true,
-				// Add inlay hint provider capability with more detailed configuration
-				inlayHintProvider: {
-					resolveProvider: false, // We don't need to resolve hints further
-				},
-				// Add document formatting capability
-				documentFormattingProvider: true,
-				codeActionProvider: {
-					codeActionKinds: ['quickfix'],
-				},
-				// Add linked editing range provider capability
-				linkedEditingRangeProvider: true,
 			},
 		};
-		if (params.capabilities.workspace?.configuration) {
-			hasConfigurationCapability = true;
-		}
+		initializeClientConfiguration(connection, params.capabilities.workspace?.configuration === true);
+		hasDynamicConfigurationRegistration = params.capabilities.workspace?.didChangeConfiguration?.dynamicRegistration
+			=== true;
 		if (params.capabilities.workspace?.workspaceFolders) {
 			hasWorkspaceFolderCapability = true;
+			result.capabilities.workspace = { workspaceFolders: { supported: true, changeNotifications: true } };
 		}
 		if (params.capabilities.workspace?.inlayHint?.refreshSupport) {
 			hasInlayHintRefreshSupport = true;
@@ -156,27 +129,25 @@ export function startServer(
 
 		const trees = new Trees(documents);
 		optionsManager = BeancountOptionsManager.getInstance();
-		optionsManager.setWorkspaceFolders((params.workspaceFolders ?? []).map(folder => folder.uri));
+		const workspaceUris = documents.workspaceFolders.map(folder => folder.uri);
+		optionsManager.setWorkspaceFolders(workspaceUris);
 		symbolIndex = new SymbolIndex(documents, trees, symbolStorage, optionsManager);
-		symbolIndex.setWorkspaceFolders((params.workspaceFolders ?? []).map(folder => folder.uri));
+		symbolIndex.setWorkspaceFolders(workspaceUris);
 
 		// 创建PriceMap实例
 		const priceMap = new PriceMap(symbolIndex, trees, documents);
 
-		features.push(new SemanticTokenFeature(documents, trees));
+		features.push(new SemanticTokenFeature(documents, trees, params.capabilities));
 		features.push(new CompletionFeature(documents, trees, symbolIndex));
-		features.push(new SelectionRangesFeature(documents, trees));
+		features.push(new SelectionRangesFeature(documents, trees, params.capabilities));
 		features.push(new DefinitionFeature(documents, trees, symbolIndex));
 		features.push(new ReferencesFeature(documents, trees, symbolIndex));
-		features.push(new FoldingRangeFeature(documents, trees));
+		features.push(new FoldingRangeFeature(documents, trees, params.capabilities));
 		features.push(new RenameFeature(documents, trees, symbolIndex));
 		features.push(new DocumentSymbolsFeature(documents, trees));
 		features.push(new DocumentLinksFeature(documents, trees));
 		features.push(new FormatterFeature(documents, trees));
-		features.push(new LinkedEditingRangeFeature(documents, trees));
-		result.capabilities.codeActionProvider = {
-			codeActionKinds: ['quickfix'],
-		};
+		features.push(new LinkedEditingRangeFeature(documents, trees, params.capabilities));
 
 		if (typeof beanMgrFactory === 'function') {
 			beanMgr = new ContextualBeancountManager(connection, documents, contextRegistry, beanMgrFactory);
@@ -187,11 +158,10 @@ export function startServer(
 		features.push(new CodeActionFeature(documents, trees, beanMgr));
 
 		const codeLensRefreshSupport = !!params.capabilities.workspace?.codeLens?.refreshSupport;
-		// CodeLens feature is gated by beancount manager enablement at runtime.
-		result.capabilities.codeLensProvider = {
-			resolveProvider: true,
-		};
 		features.push(new CodeLensFeature(documents, trees, beanMgr, codeLensRefreshSupport));
+		for (const feature of features) {
+			Object.assign(result.capabilities, feature.getCapabilities?.());
+		}
 		// Initialize all features
 		symbolIndex.initFiles(documents.all().map(doc => doc.uri));
 
@@ -278,7 +248,9 @@ export function startServer(
 
 	connection.onInitialized(async () => {
 		for (const feature of features) {
-			feature.register(connection);
+			void Promise.resolve(feature.register(connection)).catch(error => {
+				serverLogger.warn(`Failed to register ${feature.constructor.name}: ${String(error)}`);
+			});
 		}
 
 		// Relay runtime status changes before any manager initialization so the
@@ -294,44 +266,85 @@ export function startServer(
 				serverLogger.debug(`Failed to refresh inlay hints after runtime change: ${String(error)}`);
 			});
 		};
-		const hoverFeature = features.find(f => f instanceof HoverFeature) as HoverFeature | undefined;
-		const applyScopedPriceConfiguration = async (scopeUri: string) => {
-			if (!hoverFeature) return;
-			const config = await connection.workspace.getConfiguration({ scopeUri, section: 'beanLsp' });
-			hoverFeature.setPriceMapMainCurrency(config.mainCurrency ?? '', scopeUri);
-			hoverFeature.setPriceMapAllowedCurrencies(config.currencys ?? [], scopeUri);
-		};
-		const refreshLedgerContexts = async () => {
+		const hoverFeature = features.find(feature => feature instanceof HoverFeature);
+		const refreshWorkspace = async (initial: boolean) => {
 			const previousContexts = [...contextRegistry.all];
-			await contextRegistry.refreshConfiguration();
-			const activeContextIds = new Set(contextRegistry.all.map(context => context.id));
+			if (initial) await contextRegistry.initialize();
+			else await contextRegistry.refreshConfiguration();
+
+			const contexts = contextRegistry.all;
+			const activeContextIds = new Set(contexts.map(context => context.id));
 			for (const context of previousContexts) {
 				if (activeContextIds.has(context.id)) continue;
 				sendRuntimeStatus({ mode: 'off', scopeUri: context.workspace.uri, contextId: context.id });
 			}
-			const folders = await connection.workspace.getWorkspaceFolders() ?? [];
-			const workspaceUris = folders.map(folder => folder.uri);
-			symbolIndex.setWorkspaceFolders(workspaceUris);
-			optionsManager.setWorkspaceFolders(workspaceUris);
-			optionsManager.setWorkspaceMainFiles(contextRegistry.all.map(context => ({
+			optionsManager.setWorkspaceMainFiles(contexts.map(context => ({
 				workspaceUri: context.workspace.uri,
 				mainFileUri: context.mainFileUri,
 			})));
 			if (beanMgr instanceof ContextualBeancountManager) beanMgr.reconcileContexts();
-			for (const context of contextRegistry.all) {
-				await symbolIndex.initFiles([context.mainFileUri]);
-				await beanMgr?.setMainFile(context.mainFileUri);
-				await applyScopedPriceConfiguration(context.workspace.uri);
+
+			// Cross-file language features must be available even if Beancheck cannot start.
+			for (const context of contexts) await symbolIndex.initFiles([context.mainFileUri]);
+			await symbolIndex.initFiles(documents.beanFiles);
+			await symbolIndex.unleashFiles([]);
+
+			const scopeUri = contexts.length === 1 ? contexts[0]!.mainFileUri : documents.workspaceFolders[0]?.uri;
+			const config = await getClientConfiguration(connection, { scopeUri, section: 'beanLsp' });
+			if (config.trace?.server) {
+				const logLevel = mapTraceServerToLogLevel(config.trace.server);
+				serverLogger.setLevel(logLevel);
+				serverLogger.info(
+					`Log level set to ${logLevelToString(logLevel)} (from trace.server: ${config.trace.server})`,
+				);
+			}
+			hoverFeature?.setPriceMapMainCurrency(config.mainCurrency ?? '');
+			hoverFeature?.setPriceMapAllowedCurrencies(config.currencys ?? []);
+
+			for (const context of contexts) {
+				const scopeUri = context.workspace.uri;
+				const scopedConfig = await getClientConfiguration(connection, { scopeUri, section: 'beanLsp' });
+				hoverFeature?.setPriceMapMainCurrency(scopedConfig.mainCurrency ?? '', scopeUri);
+				hoverFeature?.setPriceMapAllowedCurrencies(scopedConfig.currencys ?? [], scopeUri);
+				try {
+					await beanMgr?.setMainFile(context.mainFileUri);
+				} catch (error) {
+					serverLogger.warn(`Failed to initialize Beancheck for ${context.mainFileUri}: ${String(error)}`);
+				}
 				sendRuntimeStatus({
-					...beanMgr?.getRuntimeStatus(context.workspace.uri) ?? { mode: 'off' },
-					scopeUri: context.workspace.uri,
+					...beanMgr?.getRuntimeStatus(scopeUri) ?? { mode: 'off' },
+					scopeUri,
 					contextId: context.id,
 				});
 			}
 		};
+
+		let workspaceUpdate = Promise.resolve();
+		const queueWorkspaceUpdate = (update: () => Promise<void>) => {
+			workspaceUpdate = workspaceUpdate.then(update).catch(error => {
+				serverLogger.error(`Failed to update workspace: ${String(error)}`);
+			});
+			return workspaceUpdate;
+		};
 		if (hasWorkspaceFolderCapability) {
-			connection.workspace.onDidChangeWorkspaceFolders(() => {
-				void refreshLedgerContexts();
+			connection.workspace.onDidChangeWorkspaceFolders(event => {
+				void queueWorkspaceUpdate(async () => {
+					documents.updateWorkspaceFolders(event);
+					const workspaceUris = documents.workspaceFolders.map(folder => folder.uri);
+					symbolIndex.setWorkspaceFolders(workspaceUris);
+					optionsManager.setWorkspaceFolders(workspaceUris);
+					await refreshWorkspace(false);
+				});
+			});
+		}
+		connection.onDidChangeConfiguration(({ settings }) => {
+			updateClientConfiguration(connection, settings);
+			globalEventBus.emit(GlobalEvents.ConfigurationChanged);
+			void queueWorkspaceUpdate(() => refreshWorkspace(false));
+		});
+		if (hasDynamicConfigurationRegistration) {
+			void connection.client.register(DidChangeConfigurationNotification.type, undefined).catch(error => {
+				serverLogger.debug(`Failed to subscribe to workspace configuration changes: ${String(error)}`);
 			});
 		}
 		globalEventBus.on<BeancountRuntimeStatusParams>(
@@ -347,21 +360,7 @@ export function startServer(
 			GlobalEvents.BeancountRuntimeReady,
 			refreshInlayHints,
 		);
-		if (beanMgr) {
-			if (contextRegistry.all.length > 0) {
-				for (const context of contextRegistry.all) {
-					sendRuntimeStatus({
-						...beanMgr.getRuntimeStatus(context.workspace.uri),
-						scopeUri: context.workspace.uri,
-						contextId: context.id,
-					});
-				}
-			} else {
-				sendRuntimeStatus({ mode: 'off' });
-			}
-		} else {
-			sendRuntimeStatus({ mode: 'off' });
-		}
+		sendRuntimeStatus({ mode: 'off' });
 
 		connection.onRequest(CustomMessages.QueueInit, async (uris: string[]) => {
 			serverLogger.info(`QueueInit ${uris}`);
@@ -369,123 +368,6 @@ export function startServer(
 			await symbolIndex.unleashFiles([]);
 		});
 
-		await contextRegistry.initialize();
-		optionsManager.setWorkspaceMainFiles(contextRegistry.all.map(context => ({
-			workspaceUri: context.workspace.uri,
-			mainFileUri: context.mainFileUri,
-		})));
-		const mainBeanFile = contextRegistry.all.length === 1 ? contextRegistry.all[0]!.mainFileUri : null;
-		serverLogger.info(`mainBeanFile ${mainBeanFile}`);
-		let initFiles = documents.beanFiles;
-
-		for (const context of contextRegistry.all) {
-			await symbolIndex.initFiles([context.mainFileUri]);
-			await beanMgr?.setMainFile?.(context.mainFileUri);
-			await applyScopedPriceConfiguration(context.workspace.uri);
-			sendRuntimeStatus({
-				...beanMgr?.getRuntimeStatus(context.workspace.uri) ?? { mode: 'off' },
-				scopeUri: context.workspace.uri,
-				contextId: context.id,
-			});
-			initFiles = initFiles.filter(f => f !== context.mainFileUri);
-		}
-
-		await symbolIndex.initFiles(initFiles);
-		await symbolIndex.unleashFiles([]);
-
-		if (hasConfigurationCapability) {
-			// Register for all configuration changes.
-			connection.client.register(DidChangeConfigurationNotification.type, undefined);
-
-			// Get initial configuration for trace server setting and resource-scoped settings
-			// Use mainBeanFile as scopeUri if available, otherwise use first workspace folder
-			const scopeUri = mainBeanFile || (await connection.workspace.getWorkspaceFolders())?.[0]?.uri;
-			const config = await connection.workspace.getConfiguration({
-				scopeUri,
-				section: 'beanLsp',
-			});
-			if (config.trace && config.trace.server) {
-				const logLevel = mapTraceServerToLogLevel(config.trace.server);
-				serverLogger.setLevel(logLevel);
-				serverLogger.info(
-					`Log level set to ${logLevelToString(logLevel)} (from trace.server: ${config.trace.server})`,
-				);
-			}
-
-			// Apply main currency setting
-			if (config.mainCurrency) {
-				const featureWithPriceMap = features.find(f => f instanceof HoverFeature) as HoverFeature;
-				if (featureWithPriceMap) {
-					featureWithPriceMap.setPriceMapMainCurrency(config.mainCurrency);
-					serverLogger.info(`Main currency set to: ${config.mainCurrency}`);
-				}
-			}
-
-			// Set allowed currencies list
-			if (config.currencys !== undefined) {
-				const featureWithPriceMap = features.find(f => f instanceof HoverFeature) as HoverFeature;
-				if (featureWithPriceMap) {
-					featureWithPriceMap.setPriceMapAllowedCurrencies(config.currencys || []);
-					if (config.currencys && config.currencys.length > 0) {
-						serverLogger.info(`Allowed currencies set to: ${config.currencys.join(', ')}`);
-					} else {
-						serverLogger.info('No currency restrictions set, all commodities will be used for conversions');
-					}
-				}
-			}
-
-			// Listen for configuration changes
-			connection.onDidChangeConfiguration(async _ => {
-				if (hasConfigurationCapability) {
-					globalEventBus.emit(GlobalEvents.ConfigurationChanged);
-					await refreshLedgerContexts();
-					// Use mainBeanFile as scopeUri if available
-					const mainFile = await documents.getMainBeanFileUri();
-					const scopeUri = mainFile || (await connection.workspace.getWorkspaceFolders())?.[0]?.uri;
-					const config = await connection.workspace.getConfiguration({
-						scopeUri,
-						section: 'beanLsp',
-					});
-					if (config.trace && config.trace.server) {
-						const logLevel = mapTraceServerToLogLevel(config.trace.server);
-						serverLogger.setLevel(logLevel);
-						serverLogger.info(
-							`Log level changed to ${
-								logLevelToString(logLevel)
-							} (from trace.server: ${config.trace.server})`,
-						);
-					}
-
-					// Update main currency setting
-					if (config.mainCurrency !== undefined) {
-						const featureWithPriceMap = features.find(f => f instanceof HoverFeature) as HoverFeature;
-						if (featureWithPriceMap) {
-							featureWithPriceMap.setPriceMapMainCurrency(config.mainCurrency);
-							serverLogger.info(`Main currency changed to: ${config.mainCurrency || '(auto)'}`);
-						}
-					}
-
-					// Update allowed currencies list
-					if (config.currencys !== undefined) {
-						const featureWithPriceMap = features.find(f => f instanceof HoverFeature) as HoverFeature;
-						if (featureWithPriceMap) {
-							featureWithPriceMap.setPriceMapAllowedCurrencies(config.currencys || []);
-							if (config.currencys && config.currencys.length > 0) {
-								serverLogger.info(`Allowed currencies changed to: ${config.currencys.join(', ')}`);
-							} else {
-								serverLogger.info(
-									'Currency restrictions removed, all commodities will be used for conversions',
-								);
-							}
-						}
-					}
-				}
-			});
-		}
-		if (hasWorkspaceFolderCapability) {
-			connection.workspace.onDidChangeWorkspaceFolders(_event => {
-				serverLogger.info('Workspace folder change event received.');
-			});
-		}
+		await queueWorkspaceUpdate(() => refreshWorkspace(true));
 	});
 }

@@ -11,6 +11,7 @@ vi.mock('@bean-lsp/shared', () => ({
 }));
 
 import { LedgerContextRegistry } from '../../common/ledger/context-registry';
+import { ContextualBeancountManager } from '../../common/ledger/contextual-beancount-manager';
 
 describe('LedgerContextRegistry', () => {
 	it('uses longest workspace URI prefix and keeps source contexts isolated', async () => {
@@ -20,7 +21,6 @@ describe('LedgerContextRegistry', () => {
 		];
 		let watchedHandler: ((event: { changes: never[] }) => void) | undefined;
 		const connection = {
-			workspace: { getWorkspaceFolders: () => Promise.resolve(folders) },
 			onDidChangeWatchedFiles(handler: typeof watchedHandler) {
 				watchedHandler = handler;
 				return { dispose() {} };
@@ -33,8 +33,11 @@ describe('LedgerContextRegistry', () => {
 			['file:///repo/nested/main.bean', ''],
 		]);
 		const documents = {
+			workspaceFolders: folders,
 			refetchBeanFiles: () => Promise.resolve(),
-			getMainBeanFileUriFor: (scope: string) => Promise.resolve(`${scope}/main.bean`),
+			getMainBeanFileUriFor: vi.fn((scope: string): Promise<string | null> =>
+				Promise.resolve(`${scope}/main.bean`)
+			),
 			getBeanFilesFor: (scope: string) => [`${scope}/main.bean`],
 			retrieve: (uri: string) => Promise.resolve(TextDocument.create(uri, 'beancount', 1, files.get(uri) ?? '')),
 			isOpen: () => false,
@@ -71,6 +74,23 @@ describe('LedgerContextRegistry', () => {
 		await vi.waitFor(() => {
 			expect(registry.forDocument(mainUri)?.sources.snapshot.files.get(mainUri)?.text).toBe('disk');
 		});
+
+		const disposeSources = vi.spyOn(registry.forDocument(mainUri)!.sources, 'dispose');
+		const disposeRuntime = vi.fn();
+		const manager = new ContextualBeancountManager(connection as never, documents as never, registry, () => ({
+			setMainFile: vi.fn().mockResolvedValue(undefined),
+			dispose: disposeRuntime,
+		} as never));
+		await manager.setMainFile(mainUri);
+
+		documents.getMainBeanFileUriFor.mockResolvedValueOnce(null);
+		await registry.refreshConfiguration();
+		manager.reconcileContexts();
+
+		expect(registry.forDocument(mainUri)).toBeNull();
+		expect(registry.all.map(context => context.workspace)).toEqual([folders[1]]);
+		expect(disposeSources).toHaveBeenCalledOnce();
+		expect(disposeRuntime).toHaveBeenCalledOnce();
 		registry.dispose();
 	});
 });
