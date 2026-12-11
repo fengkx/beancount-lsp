@@ -21,7 +21,7 @@ catalogs:
     eslint-plugin-turbo: ^2.10.5
     eslint-plugin-unused-imports: ^4.4.1
   prod:
-    zod: ^4.4.3
+    zod: ^4.6.7
   types:
     '@fengkx/tsconfig': ^2.0.0
     '@types/node': ^24.13.3
