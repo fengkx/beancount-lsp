@@ -73,3 +73,18 @@ describe('SourceSnapshotService', () => {
 		expect(revisions).toEqual([2]);
 	});
 });
+
+it('keeps only the buffer when disk and editor spell the same URI differently', async () => {
+	const root = 'file:///tmp/a%2Bb', main = root + '/main.bean', disk = 'file:///tmp/a+b/main.bean';
+	const docs = new SnapshotDocumentStore();
+	docs.set(disk, 'old');
+	docs.set(main, 'new', true);
+	const service = new SourceSnapshotService(docs as never, root, main);
+	const snapshot = await service.reset([disk]);
+	expect([...snapshot.files.values()].map(f => f.text)).toEqual(['new']);
+	service.update(disk, 'edited', 2);
+	expect([...service.snapshot.files.keys()]).toEqual([main]);
+	expect(service.snapshot.files.get(main)?.text).toBe('edited');
+	service.remove(disk);
+	expect(service.snapshot.files.size).toBe(0);
+});

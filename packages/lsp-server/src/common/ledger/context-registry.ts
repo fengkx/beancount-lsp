@@ -1,5 +1,6 @@
 import { Logger } from '@bean-lsp/shared';
 import { Connection, FileChangeType, WorkspaceFolder } from 'vscode-languageserver';
+import { URI, Utils as UriUtils } from 'vscode-uri';
 import { DocumentStore } from '../document-store';
 import { onDidChangeWatchedFiles } from '../utils/watched-files';
 import { isUriWithin, normalizeUri } from '../utils/workspace-uri';
@@ -56,6 +57,14 @@ export class LedgerContextRegistry {
 			.sort((left, right) =>
 				normalizeUri(right.workspace.uri).length - normalizeUri(left.workspace.uri).length
 			)[0] ?? null;
+	}
+
+	needsMainFileRefresh(uri: string): boolean {
+		if (!uri.endsWith('/main.bean')) return false;
+		return this.documents.workspaceFolders.some(folder =>
+			!this.contexts.has(folder.uri)
+			&& UriUtils.joinPath(URI.parse(folder.uri), 'main.bean').toString() === normalizeUri(uri)
+		);
 	}
 
 	forWorkspace(workspaceUri: string): LedgerSourceContext | null {

@@ -36,6 +36,7 @@ import { getClientConfiguration } from '../common/utils/client-configuration';
 import { globalEventBus, GlobalEvents, LedgerContextEvent } from '../common/utils/event-bus';
 import { SubaccountBalanceIndex } from '../common/utils/subaccount-index';
 import { onDidChangeWatchedFiles } from '../common/utils/watched-files';
+import { isUriWithin } from '../common/utils/workspace-uri';
 import { expandPythonPath } from './python-path';
 import { ShadowWorkspace } from './shadow-workspace';
 
@@ -362,7 +363,7 @@ class BeancountManager implements RealBeancountManager {
 		}));
 		this.subscriptions.push(connection.onDidSaveTextDocument(this.onDocumentSaved.bind(this)));
 		this.subscriptions.push(documents.onDidChangeContent2(event => {
-			if (!this.workspaceUri || !event.document.uri.startsWith(this.workspaceUri)) {
+			if (!this.workspaceUri || !isUriWithin(event.document.uri, this.workspaceUri)) {
 				if (
 					this.sourceService && this.isReferencedExternalUri(event.document.uri, this.sourceService.snapshot)
 				) {
@@ -384,7 +385,7 @@ class BeancountManager implements RealBeancountManager {
 			);
 		}));
 		this.subscriptions.push(documents.onDidClose(event => {
-			if (!this.workspaceUri || !event.document.uri.startsWith(this.workspaceUri)) return;
+			if (!this.workspaceUri || !isUriWithin(event.document.uri, this.workspaceUri)) return;
 			if (!this.sourceService) {
 				this.hasUnsavedSavedFileInput = false;
 				this.markBeancheckInputChanged('closed-saved-file-input');
@@ -399,7 +400,7 @@ class BeancountManager implements RealBeancountManager {
 		this.subscriptions.push(onDidChangeWatchedFiles(connection, event => {
 			if (!this.sourceService || !this.workspaceUri) return;
 			for (const change of event.changes) {
-				if (!change.uri.startsWith(this.workspaceUri)) continue;
+				if (!isUriWithin(change.uri, this.workspaceUri)) continue;
 				if (change.type === FileChangeType.Deleted) {
 					this.sourceService.remove(change.uri);
 					continue;

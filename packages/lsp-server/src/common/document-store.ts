@@ -52,6 +52,7 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 	readonly onDidChangeContent2: Event<TextDocumentChange2> = this._onDidChangeContent2.event;
 
 	private _beanFiles: string[] = [];
+	private readonly openUris = new Map<string, string>();
 	private _workspaceFolders: WorkspaceFolder[] = [];
 	private _initializeParams: InitializeParams | undefined;
 
@@ -106,6 +107,8 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 			},
 		});
 		this.listen(_connection);
+		this.onDidOpen(({ document }) => this.openUris.set(normalizeUri(document.uri), document.uri));
+		this.onDidClose(({ document }) => this.openUris.delete(normalizeUri(document.uri)));
 	}
 
 	/**
@@ -258,15 +261,25 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 	}
 
 	get beanFiles(): string[] {
-		return this._beanFiles;
+		const files = new Map(this._beanFiles.map(uri => [normalizeUri(uri), uri]));
+		for (const [key, uri] of this.openUris) {
+			if (
+				files.has(key)
+				|| (/\.bean(count)?$/.test(uri) && this.workspaceFolders.some(folder => isUriWithin(uri, folder.uri)))
+			) {
+				files.set(key, uri);
+			}
+		}
+		return [...files.values()];
 	}
 
 	getBeanFilesFor(workspaceUri: string): string[] {
-		return this._beanFiles.filter(uri => isUriWithin(uri, workspaceUri));
+		return this.beanFiles.filter(uri => isUriWithin(uri, workspaceUri));
 	}
 
 	private override get(uri: string): TextDocument | undefined {
-		return super.get(uri);
+		const openUri = this.openUris.get(normalizeUri(uri));
+		return super.get(openUri ?? uri);
 	}
 
 	public isOpen(uri: string): boolean {
@@ -279,11 +292,15 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 			return result;
 		}
 
-		let cached = this._documentsCache.get(uri);
+		const key = normalizeUri(uri);
+		let cached = this._documentsCache.get(key);
 
 		if (!cached) {
 			cached = await this._requestDocument(uri);
-			this._documentsCache.set(uri, cached);
+			// A buffer may have opened while the disk read was in flight.
+			const opened = this.get(uri);
+			if (opened) return opened;
+			this._documentsCache.set(key, cached);
 		}
 		return cached;
 	}
@@ -309,7 +326,7 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 	}
 
 	removeFile(uri: string): boolean {
-		return this._documentsCache.delete(uri);
+		return this._documentsCache.delete(normalizeUri(uri));
 	}
 
 	public async getWorkspaceFolderFor(scopeUri?: string): Promise<WorkspaceFolder | null> {
@@ -335,8 +352,7 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 			? config.mainBeanFile
 			: undefined;
 		const mainUri = UriUtils.joinPath(URI.parse(rootUri), mainFile ?? 'main.bean').toString();
-		if (this.isOpen(mainUri)) return mainUri;
-		const openMainUri = this.all().find(document => normalizeUri(document.uri) === mainUri)?.uri;
+		const openMainUri = this.openUris.get(mainUri);
 		if (openMainUri) return openMainUri;
 
 		if (this._beanFiles.includes(mainUri)) return mainUri;

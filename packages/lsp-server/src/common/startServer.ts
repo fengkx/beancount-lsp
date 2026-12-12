@@ -326,6 +326,20 @@ export function startServer(
 			});
 			return workspaceUpdate;
 		};
+		const refreshMissingMainFile = (uri: string) => {
+			if (!contextRegistry.needsMainFileRefresh(uri)) return;
+			void queueWorkspaceUpdate(async () => {
+				// Initialization or a concurrent create notification may have already loaded it.
+				if (contextRegistry.needsMainFileRefresh(uri)) await refreshWorkspace(false);
+			});
+		};
+		documents.onDidOpen(({ document }) => refreshMissingMainFile(document.uri));
+		documents.onDidSave(({ document }) => refreshMissingMainFile(document.uri));
+		onDidChangeWatchedFiles(connection, event => {
+			for (const change of event.changes) {
+				if (change.type === FileChangeType.Created) refreshMissingMainFile(change.uri);
+			}
+		});
 		if (hasWorkspaceFolderCapability) {
 			connection.workspace.onDidChangeWorkspaceFolders(event => {
 				void queueWorkspaceUpdate(async () => {

@@ -91,6 +91,12 @@ describe('LedgerContextRegistry', () => {
 		expect(registry.all.map(context => context.workspace)).toEqual([folders[1]]);
 		expect(disposeSources).toHaveBeenCalledOnce();
 		expect(disposeRuntime).toHaveBeenCalledOnce();
+		expect(registry.needsMainFileRefresh(mainUri)).toBe(true);
+		expect(registry.needsMainFileRefresh('file:///repo/accounts.bean')).toBe(false);
+		expect(registry.needsMainFileRefresh('file:///repo/nested/main.bean')).toBe(false);
+		await registry.refreshConfiguration();
+		expect(registry.needsMainFileRefresh(mainUri)).toBe(false);
+		expect(registry.forWorkspace(folders[0]!.uri)?.mainFileUri).toBe(mainUri);
 		registry.dispose();
 	});
 });

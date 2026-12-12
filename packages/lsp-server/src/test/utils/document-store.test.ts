@@ -98,6 +98,21 @@ describe('DocumentStore', () => {
 		expect((await editorStore.retrieve(mainUri!)).getText()).toBe('; unsaved');
 	});
 
+	it('prefers an open buffer over a differently encoded disk URI', async () => {
+		const rootUri = 'file:///tmp/a%2Bb';
+		const disk = 'file:///tmp/a+b/main.bean';
+		const uri = `${rootUri}/main.bean`;
+		const { store, didOpen } = createWorkspaceStore([disk]);
+		store.setInitializeParams({ processId: null, rootUri, capabilities: {} });
+		await store.refetchBeanFiles();
+		didOpen({ textDocument: { uri, languageId: 'beancount', version: 2, text: '; edited' } });
+
+		expect(store.beanFiles).toEqual([uri]);
+		expect(store.isOpen(disk)).toBe(true);
+		expect((await store.retrieve(disk)).getText()).toBe('; edited');
+		expect(await store.getMainBeanFileUri()).toBe(uri);
+	});
+
 	it('debounces content changes independently for each document', async () => {
 		vi.useFakeTimers();
 

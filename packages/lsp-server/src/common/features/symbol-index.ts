@@ -217,6 +217,7 @@ export class SymbolIndex {
 	private logger = new Logger('index');
 	private workspaceUris: string[] = [];
 	private readonly indexedTrees = new WeakSet<Tree>();
+	private readonly indexedUris = new Map<string, string>();
 
 	constructor(
 		private readonly _documents: DocumentStore,
@@ -322,10 +323,13 @@ export class SymbolIndex {
 	}
 
 	removeFile(uri: string): void {
+		const key = normalizeUri(uri);
+		uri = this.indexedUris.get(key) ?? uri;
+		this.indexedUris.delete(key);
 		this._syncQueue.dequeue(uri);
 		this._asyncQueue.dequeue(uri);
 		this._symbolInfoStorage.removeSync({ _uri: uri });
-		this._optionsManager.clearOptionsForSource(uri);
+		this._optionsManager.clearOptionsForSource(key);
 
 		const oldSummary = this._fileSummaries.get(uri);
 		if (oldSummary) {
@@ -586,15 +590,21 @@ export class SymbolIndex {
 	private async _doIndex(document: TextDocument) {
 		this.logger.debug(`[index] Indexing document: ${document.uri}`);
 		const indexed = await this._trees.withParseTree(document, async tree => {
-			if (this.indexedTrees.has(tree)) {
+			const workspace = this.getWorkspaceForUri(document.uri);
+			const key = normalizeUri(document.uri);
+			const previousUri = this.indexedUris.get(key);
+			if (
+				previousUri === document.uri && this.indexedTrees.has(tree)
+				&& this._fileSummaries.get(document.uri)?.workspace === workspace
+			) {
 				this.logger.debug(`[index] Skipping unchanged tree: ${document.uri}`);
 				return false;
 			}
 
+			if (previousUri && previousUri !== document.uri) this.removeFile(previousUri);
 			await this._processOptionsDirectives(document, tree);
 
 			const symbols = await getSymbolsFromTree(document, tree);
-			const workspace = this.getWorkspaceForUri(document.uri);
 			if (workspace) {
 				for (const symbol of symbols) symbol._workspace = workspace;
 			}
@@ -606,6 +616,7 @@ export class SymbolIndex {
 				symbols,
 				symbol => symbol.name,
 			);
+			this.indexedUris.set(key, document.uri);
 			this.indexedTrees.add(tree);
 
 			const oldSummary = this._fileSummaries.get(document.uri);
@@ -666,7 +677,7 @@ export class SymbolIndex {
 			this.logger.debug(`Found option in ${document.uri}: ${key} = ${value}`);
 		}
 
-		this._optionsManager.replaceOptionsForSource(document.uri, options);
+		this._optionsManager.replaceOptionsForSource(normalizeUri(document.uri), options);
 
 		if (options.size > 0) {
 			this.logger.info(`Processed ${options.size} Beancount options in ${document.uri}`);
