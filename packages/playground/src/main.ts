@@ -42,6 +42,9 @@ import {
 import * as pako from 'pako';
 import defaultFiles from './demo-files.json';
 import defaultUserConfig from './demo-user-config.json';
+import editorWorkerUrl from 'monaco-editor/esm/vs/editor/editor.worker.js?worker&url';
+import textMateWorkerUrl from '@codingame/monaco-vscode-textmate-service-override/worker?worker&url';
+import extensionHostWorkerUrl from '@codingame/monaco-vscode-api/workers/extensionHost.worker?worker&url';
 import localFileSearchWorkerUrl from '@codingame/monaco-vscode-search-service-override/worker?worker&url';
 
 // ---------------------------------------------------------------------------
@@ -123,12 +126,15 @@ function isProjectFile(uri: { scheme: string; path: string }): boolean {
 // Worker registration
 // ---------------------------------------------------------------------------
 
-registerWorker(
-	'LocalFileSearchWorker',
-	new MonacoWorker(new URL(localFileSearchWorkerUrl, globalThis.location.href), {
-		type: 'module',
-	}),
-);
+// Vite dev cannot resolve package-relative worker URLs inside the wrapper.
+for (const [label, url] of Object.entries({
+	extensionHostWorkerMain: extensionHostWorkerUrl,
+	editorWorkerService: editorWorkerUrl,
+	TextMateWorker: textMateWorkerUrl,
+	LocalFileSearchWorker: localFileSearchWorkerUrl,
+})) {
+	registerWorker(label, new MonacoWorker(new URL(url, globalThis.location.href), { type: 'module' }));
+}
 
 // ---------------------------------------------------------------------------
 // Search service patch (FSA mode)
