@@ -5,12 +5,14 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { LANGUAGE_ID } from '@bean-lsp/shared/constraint/language';
 import {
+	ClientCapabilities,
 	Connection,
 	SelectionRange,
 	SelectionRangeParams,
-	SelectionRangeRegistrationOptions,
 	SelectionRangeRequest,
+	ServerCapabilities,
 } from 'vscode-languageserver';
 import type Parser from 'web-tree-sitter';
 import { asLspRange } from '../common';
@@ -19,14 +21,30 @@ import { Trees } from '../trees';
 import { Feature } from './types';
 
 export class SelectionRangesFeature implements Feature {
-	constructor(private _documents: DocumentStore, private _trees: Trees) {}
+	private readonly useDynamicRegistration: boolean;
+
+	constructor(
+		private _documents: DocumentStore,
+		private _trees: Trees,
+		clientCapabilities?: ClientCapabilities,
+	) {
+		this.useDynamicRegistration = clientCapabilities?.textDocument?.selectionRange?.dynamicRegistration === true;
+	}
+
+	getCapabilities(): ServerCapabilities {
+		if (this.useDynamicRegistration) return {};
+		return { selectionRangeProvider: true };
+	}
+
+	registerDynamically(connection: Connection) {
+		return connection.client.register(SelectionRangeRequest.type, {
+			documentSelector: [{ language: LANGUAGE_ID }],
+		});
+	}
 
 	register(connection: Connection) {
-		const registerOptions: SelectionRangeRegistrationOptions = {
-			documentSelector: [{ language: 'beancount' }],
-		};
-		connection.client.register(SelectionRangeRequest.type, registerOptions);
 		connection.onSelectionRanges(this.provideSelectionRanges);
+		return this.useDynamicRegistration ? this.registerDynamically(connection) : undefined;
 	}
 
 	provideSelectionRanges = async (params: SelectionRangeParams): Promise<SelectionRange[]> => {

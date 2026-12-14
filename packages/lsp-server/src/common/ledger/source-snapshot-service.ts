@@ -1,6 +1,7 @@
 import { Emitter, Event } from 'vscode-languageserver';
 import { URI, Utils as UriUtils } from 'vscode-uri';
 import { DocumentStore } from '../document-store';
+import { isUriWithin, normalizeUri } from '../utils/workspace-uri';
 import {
 	createLedgerContextId,
 	IncludeGraph,
@@ -33,6 +34,7 @@ function sameStringList(left: readonly string[] | undefined, right: readonly str
 
 export class SourceSnapshotService {
 	private revision = 0;
+	private fileUris = new Map<string, string>();
 	private files = new Map<string, SourceFileSnapshot>();
 	private readonly rawIncludesByUri = new Map<string, readonly string[]>();
 	private cachedIncludeGraph: IncludeGraph;
@@ -59,8 +61,13 @@ export class SourceSnapshotService {
 
 	async reset(uris: readonly string[]): Promise<SourceSnapshot> {
 		const next = new Map<string, SourceFileSnapshot>();
+		// Keep one stable key per file even when the editor and disk encode its URI differently.
+		const fileUris = new Map<string, string>();
 		for (const uri of uris) {
-			if (!this.isManagedBeanFile(uri)) continue;
+			if (this.isManagedBeanFile(uri)) fileUris.set(normalizeUri(uri), uri);
+		}
+		fileUris.set(normalizeUri(this.mainFileUri), this.mainFileUri);
+		for (const uri of fileUris.values()) {
 			const document = await this.documents.retrieve(uri);
 			next.set(uri, {
 				uri,
@@ -69,15 +76,7 @@ export class SourceSnapshotService {
 				origin: this.documents.isOpen(uri) ? 'open-buffer' : 'disk',
 			});
 		}
-		if (!next.has(this.mainFileUri)) {
-			const main = await this.documents.retrieve(this.mainFileUri);
-			next.set(this.mainFileUri, {
-				uri: this.mainFileUri,
-				text: main.getText(),
-				documentVersion: this.documents.isOpen(this.mainFileUri) ? main.version : undefined,
-				origin: this.documents.isOpen(this.mainFileUri) ? 'open-buffer' : 'disk',
-			});
-		}
+		this.fileUris = fileUris;
 		const removed = [...this.files.keys()].filter(uri => !next.has(uri));
 		this.files = next;
 		this.rawIncludesByUri.clear();
@@ -95,6 +94,9 @@ export class SourceSnapshotService {
 		origin: SourceFileSnapshot['origin'] = 'open-buffer',
 	): void {
 		if (!this.isManagedBeanFile(uri)) return;
+		const key = normalizeUri(uri);
+		uri = this.fileUris.get(key) ?? uri;
+		this.fileUris.set(key, uri);
 		const previous = this.files.get(uri);
 		if (previous?.text === text && previous.documentVersion === documentVersion && previous.origin === origin) {
 			return;
@@ -110,7 +112,10 @@ export class SourceSnapshotService {
 	}
 
 	remove(uri: string): void {
+		const key = normalizeUri(uri);
+		uri = this.fileUris.get(key) ?? uri;
 		if (!this.files.delete(uri)) return;
+		this.fileUris.delete(key);
 		this.rawIncludesByUri.delete(uri);
 		this.commit([], [uri], true);
 	}
@@ -155,8 +160,11 @@ export class SourceSnapshotService {
 			const rawIncludes = this.rawIncludesByUri.get(uri) ?? EMPTY_INCLUDES;
 			for (let i = 0; i < rawIncludes.length; i++) {
 				const raw = rawIncludes[i]!;
-				const resolved = this.resolveInclude(uri, raw);
-				if (resolved && this.files.has(resolved)) targets.add(resolved);
+				let target = this.resolveInclude(uri, raw) ?? undefined;
+				if (target && !this.files.has(target)) {
+					target = this.fileUris.get(target);
+				}
+				if (target) targets.add(target);
 				else missing.push(raw);
 			}
 			edges.set(uri, targets);
@@ -189,8 +197,7 @@ export class SourceSnapshotService {
 	}
 
 	private isManagedBeanFile(uri: string): boolean {
-		const parent = this.workspaceUri.endsWith('/') ? this.workspaceUri : `${this.workspaceUri}/`;
-		return (uri === this.workspaceUri || uri.startsWith(parent))
+		return isUriWithin(uri, this.workspaceUri)
 			&& (uri.endsWith('.bean') || uri.endsWith('.beancount'));
 	}
 

@@ -60,6 +60,10 @@ export class DocumentSymbolsFeature {
 		private readonly trees: Trees,
 	) {}
 
+	getCapabilities(): lsp.ServerCapabilities {
+		return { documentSymbolProvider: true };
+	}
+
 	register(connection: lsp.Connection): void {
 		connection.onDocumentSymbol((params) => this.onDocumentSymbol(params));
 	}

@@ -13,9 +13,11 @@ import {
 	RealBeancountManager,
 	RuntimeEvaluationState,
 } from '../common/features/types';
+import { getClientConfiguration } from '../common/utils/client-configuration';
 import { globalEventBus, GlobalEvents, LedgerContextEvent } from '../common/utils/event-bus';
 import { SubaccountBalanceIndex } from '../common/utils/subaccount-index';
 import { onDidChangeWatchedFiles } from '../common/utils/watched-files';
+import { isUriWithin } from '../common/utils/workspace-uri';
 import type { BeancheckMode } from './beancount-worker-client';
 import { BeancountWorkerClient } from './beancount-worker-client';
 
@@ -116,7 +118,7 @@ class BeancountBrowserManager implements RealBeancountManager {
 			void this.handleDocumentChange(event.document.uri, event.document.getText());
 		}));
 		this.subscriptions.push(documents.onDidClose(event => {
-			if (!this.workspaceUri || !event.document.uri.startsWith(this.workspaceUri)) return;
+			if (!this.workspaceUri || !isUriWithin(event.document.uri, this.workspaceUri)) return;
 			this.documents.removeFile(event.document.uri);
 			void this.documents.retrieve(event.document.uri)
 				.then(document => this.handleDocumentChange(event.document.uri, document.getText()));
@@ -172,7 +174,7 @@ class BeancountBrowserManager implements RealBeancountManager {
 	private async refreshConfiguration(): Promise<void> {
 		// Use mainFile as scopeUri if available, otherwise undefined
 		const scopeUri = this.mainFile ?? undefined;
-		const config = await this.connection.workspace.getConfiguration({
+		const config = await getClientConfiguration(this.connection, {
 			scopeUri,
 			section: 'beanLsp',
 		});

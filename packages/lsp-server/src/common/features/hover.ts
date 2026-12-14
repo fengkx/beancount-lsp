@@ -6,6 +6,7 @@ import { URI } from 'vscode-uri';
 import { compactToRange } from '../common';
 import { DocumentStore } from '../document-store';
 import { Trees } from '../trees';
+import { getClientConfiguration } from '../utils/client-configuration';
 import { globalEventBus, GlobalEvents } from '../utils/event-bus';
 import * as positionUtils from './position-utils';
 import { PriceMap } from './prices-index/price-map';
@@ -28,6 +29,10 @@ export class HoverFeature implements Feature {
 		private readonly beanMgr: RealBeancountManager | undefined,
 	) {}
 
+	getCapabilities(): lsp.ServerCapabilities {
+		return { hoverProvider: true };
+	}
+
 	register(connection: lsp.Connection): void {
 		this.connection = connection;
 		connection.onHover(async (params: lsp.HoverParams): Promise<lsp.Hover | null> => {
@@ -49,7 +54,8 @@ export class HoverFeature implements Feature {
 		const cached = this.includeSubaccountBalances.get(workspaceUri);
 		if (cached !== undefined) return cached;
 		try {
-			const config = await this.connection?.workspace.getConfiguration({
+			if (!this.connection) return false;
+			const config = await getClientConfiguration(this.connection, {
 				scopeUri,
 				section: 'beanLsp',
 			});
@@ -933,12 +939,10 @@ export class HoverFeature implements Feature {
 			};
 		}
 
-		const workspaceFolders = await this.connection.workspace.getWorkspaceFolders();
+		const workspaceFolders = this.documents.workspaceFolders;
 
 		// Process all usages and group by filename
 		const processUsage = (usage: SymbolInfo, type: 'regular' | 'push' | 'pop') => {
-			if (!workspaceFolders) return;
-
 			const workspaceFolder = workspaceFolders.find(folder => usage._uri.startsWith(folder.uri));
 			if (!workspaceFolder) return;
 

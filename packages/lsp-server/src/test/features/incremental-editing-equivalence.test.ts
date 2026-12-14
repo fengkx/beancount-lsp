@@ -401,7 +401,6 @@ describe('incremental folding ranges equivalence', () => {
 				endLine: c.node.endPosition.row,
 				startCharacter: c.node.startPosition.column,
 				endCharacter: c.node.endPosition.column,
-				kind: c.name,
 			}));
 			refTree.delete();
 			expect(actual).toEqual(expected);
@@ -746,7 +745,6 @@ describe('Org/Markdown section container support', () => {
 			endLine: c.node.endPosition.row,
 			startCharacter: c.node.startPosition.column,
 			endCharacter: c.node.endPosition.column,
-			kind: 'folding',
 		}));
 		expect(initialFold).toEqual(expectedInitialFold);
 		fullFoldTree.delete();
@@ -780,7 +778,6 @@ describe('Org/Markdown section container support', () => {
 			endLine: c.node.endPosition.row,
 			startCharacter: c.node.startPosition.column,
 			endCharacter: c.node.endPosition.column,
-			kind: 'folding',
 		}));
 		expect(incFold).toEqual(expectedFold);
 		freshTree.delete();

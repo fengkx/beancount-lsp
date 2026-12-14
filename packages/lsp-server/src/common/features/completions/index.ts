@@ -19,12 +19,14 @@ import {
 	CompletionParams,
 	Connection,
 	Position,
+	ServerCapabilities,
 } from 'vscode-languageserver';
 import type { TextDocument } from 'vscode-languageserver-textdocument';
 import type Parser from 'web-tree-sitter';
 import { nodeAtPosition } from '../../common';
 import { DocumentStore } from '../../document-store';
 import { Trees } from '../../trees';
+import { getClientConfiguration } from '../../utils/client-configuration';
 import { globalEventBus, GlobalEvents } from '../../utils/event-bus';
 import { SymbolIndex } from '../symbol-index';
 import { Feature } from '../types';
@@ -52,7 +54,7 @@ const Tuple = <T extends unknown[]>(xs: readonly [...T]): T => xs as T;
  * '"' - Payee/narration completions
  * '^' - Link completions
  */
-export const triggerCharacters = Tuple(
+const triggerCharacters = Tuple(
 	[
 		'2',
 		'#',
@@ -121,6 +123,10 @@ export class CompletionFeature implements Feature {
 	 *
 	 * @param connection The language server connection
 	 */
+	getCapabilities(): ServerCapabilities {
+		return { completionProvider: { resolveProvider: true, triggerCharacters } };
+	}
+
 	register(connection: Connection): void {
 		this.connection = connection;
 		connection.onCompletion(this.provideCompletionItems);
@@ -145,7 +151,7 @@ export class CompletionFeature implements Feature {
 
 	private async refreshCompletionConfig(scopeUri?: string): Promise<void> {
 		try {
-			const config = await this.connection!.workspace.getConfiguration({
+			const config = await getClientConfiguration(this.connection!, {
 				scopeUri,
 				section: 'beanLsp.completion',
 			});

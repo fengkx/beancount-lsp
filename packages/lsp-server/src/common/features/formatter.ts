@@ -1,10 +1,11 @@
 // Import necessary modules
 import { Logger } from '@bean-lsp/shared';
-import { Connection, DocumentFormattingParams, Range, TextEdit } from 'vscode-languageserver';
+import { Connection, DocumentFormattingParams, Range, ServerCapabilities, TextEdit } from 'vscode-languageserver';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import Parser from 'web-tree-sitter';
 import { DocumentStore } from '../document-store';
 import { Trees } from '../trees';
+import { getClientConfiguration } from '../utils/client-configuration';
 import { Feature } from './types';
 
 // Constants for formatting
@@ -21,6 +22,10 @@ export class FormatterFeature implements Feature {
 		private readonly documents: DocumentStore,
 		private readonly trees: Trees,
 	) {}
+
+	getCapabilities(): ServerCapabilities {
+		return { documentFormattingProvider: true };
+	}
 
 	register(connection: Connection): void {
 		// Register for document formatting if enabled
@@ -54,7 +59,7 @@ export class FormatterFeature implements Feature {
 		scopeUri: string,
 	): Promise<{ enabled: boolean; alignCurrency: boolean }> {
 		try {
-			const config = await connection.workspace.getConfiguration({
+			const config = await getClientConfiguration(connection, {
 				scopeUri,
 				section: 'beanLsp',
 			});

@@ -134,3 +134,22 @@ describe('SymbolIndex option extraction', () => {
 		}
 	});
 });
+
+it('reassigns cached trees when a nested workspace is added', async () => {
+	mocks.matches.mockResolvedValue([]);
+	const doc = TextDocument.create('file:///repo/child/main.bean', 'beancount', 1, baseText);
+	const tree = parser.parse(baseText);
+	const replaceAsync = vi.fn().mockResolvedValue([]);
+	const index = new SymbolIndex(
+		{} as never,
+		{ withParseTree: (_document: TextDocument, cb: (tree: Parser.Tree) => Promise<boolean>) => cb(tree) } as never,
+		{ replaceAsync } as never,
+		new BeancountOptionsManager(),
+	);
+	index.setWorkspaceFolders(['file:///repo']);
+	await (index as unknown as SymbolIndexInternals)._doIndex(doc);
+	index.setWorkspaceFolders(['file:///repo', 'file:///repo/child']);
+	await (index as unknown as SymbolIndexInternals)._doIndex(doc);
+	expect(replaceAsync).toHaveBeenCalledTimes(2);
+	tree.delete();
+});

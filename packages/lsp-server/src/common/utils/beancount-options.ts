@@ -3,6 +3,7 @@ import Big from 'big.js';
 import type { LiteralUnion } from 'type-fest';
 import { Emitter } from 'vscode-languageserver';
 import { parseExpression } from './expression-parser';
+import { isUriWithin, normalizeUri } from './workspace-uri';
 
 // Create a logger for the options manager
 const logger = new Logger('BeancountOptions');
@@ -116,12 +117,12 @@ export class BeancountOptionsManager {
 	}
 
 	public setWorkspaceFolders(workspaceUris: string[]): void {
-		this.workspaceUris = [...workspaceUris].sort((a, b) => b.length - a.length);
+		this.workspaceUris = [...workspaceUris].sort((a, b) => normalizeUri(b).length - normalizeUri(a).length);
 	}
 
 	public setWorkspaceMainFiles(contexts: readonly { workspaceUri: string; mainFileUri: string }[]): void {
 		this.workspaceMainFiles = new Map(
-			contexts.map(context => [context.workspaceUri, context.mainFileUri]),
+			contexts.map(context => [context.workspaceUri, normalizeUri(context.mainFileUri)]),
 		);
 	}
 
@@ -146,11 +147,8 @@ export class BeancountOptionsManager {
 	}
 
 	private getScopedOption(name: SupportedOption, scopeUri: string): BeancountOption | undefined {
-		const workspaceUri = this.workspaceUris.find(uri => {
-			const root = uri.endsWith('/') ? uri : `${uri}/`;
-			return scopeUri === uri || scopeUri.startsWith(root);
-		});
-		const source = workspaceUri ? this.workspaceMainFiles.get(workspaceUri) : scopeUri;
+		const workspaceUri = this.workspaceUris.find(uri => isUriWithin(scopeUri, uri));
+		const source = workspaceUri ? this.workspaceMainFiles.get(workspaceUri) : normalizeUri(scopeUri);
 		if (!source) return undefined;
 		const value = this.sourceOptions.get(source)?.get(name);
 		return value === undefined

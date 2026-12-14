@@ -30,11 +30,13 @@ import {
 	RealBeancountManager,
 	RuntimeEvaluationState,
 } from '../common/features/types';
-import { SubaccountBalanceIndex } from '../common/utils/subaccount-index';
 import type { SourceFileSnapshot, SourceSnapshot } from '../common/ledger/snapshots';
 import { SourceSnapshotService } from '../common/ledger/source-snapshot-service';
+import { getClientConfiguration } from '../common/utils/client-configuration';
 import { globalEventBus, GlobalEvents, LedgerContextEvent } from '../common/utils/event-bus';
+import { SubaccountBalanceIndex } from '../common/utils/subaccount-index';
 import { onDidChangeWatchedFiles } from '../common/utils/watched-files';
+import { isUriWithin } from '../common/utils/workspace-uri';
 import { expandPythonPath } from './python-path';
 import { ShadowWorkspace } from './shadow-workspace';
 
@@ -46,8 +48,7 @@ const BEANCHECK_SCRIPT_HASH = createHash('sha256')
 	.digest('hex')
 	.slice(0, 16);
 
-const BEANCHECK_BOOTSTRAP_CODE =
-	'import runpy, sys; path = sys.argv.pop(1); runpy.run_path(path, run_name="__main__")';
+const BEANCHECK_BOOTSTRAP_CODE = 'import runpy, sys; path = sys.argv.pop(1); runpy.run_path(path, run_name="__main__")';
 
 function ensureBeancheckScriptPath(): string {
 	const uidSuffix = typeof process.getuid === 'function' ? `-${process.getuid()}` : '';
@@ -362,7 +363,7 @@ class BeancountManager implements RealBeancountManager {
 		}));
 		this.subscriptions.push(connection.onDidSaveTextDocument(this.onDocumentSaved.bind(this)));
 		this.subscriptions.push(documents.onDidChangeContent2(event => {
-			if (!this.workspaceUri || !event.document.uri.startsWith(this.workspaceUri)) {
+			if (!this.workspaceUri || !isUriWithin(event.document.uri, this.workspaceUri)) {
 				if (
 					this.sourceService && this.isReferencedExternalUri(event.document.uri, this.sourceService.snapshot)
 				) {
@@ -384,7 +385,7 @@ class BeancountManager implements RealBeancountManager {
 			);
 		}));
 		this.subscriptions.push(documents.onDidClose(event => {
-			if (!this.workspaceUri || !event.document.uri.startsWith(this.workspaceUri)) return;
+			if (!this.workspaceUri || !isUriWithin(event.document.uri, this.workspaceUri)) return;
 			if (!this.sourceService) {
 				this.hasUnsavedSavedFileInput = false;
 				this.markBeancheckInputChanged('closed-saved-file-input');
@@ -399,7 +400,7 @@ class BeancountManager implements RealBeancountManager {
 		this.subscriptions.push(onDidChangeWatchedFiles(connection, event => {
 			if (!this.sourceService || !this.workspaceUri) return;
 			for (const change of event.changes) {
-				if (!change.uri.startsWith(this.workspaceUri)) continue;
+				if (!isUriWithin(change.uri, this.workspaceUri)) continue;
 				if (change.type === FileChangeType.Deleted) {
 					this.sourceService.remove(change.uri);
 					continue;
@@ -447,7 +448,7 @@ class BeancountManager implements RealBeancountManager {
 		this.workspaceUri = folder?.uri ?? null;
 		this.cachedPython3Path = null;
 		this.cachedPython3Scope = null;
-		const config = await this.connection.workspace.getConfiguration({
+		const config = await getClientConfiguration(this.connection, {
 			scopeUri: folder?.uri ?? mainFileUri,
 			section: 'beanLsp',
 		});
@@ -498,7 +499,7 @@ class BeancountManager implements RealBeancountManager {
 		if (this.cachedPython3Path !== null && this.cachedPython3Scope === scopeKey) {
 			return this.cachedPython3Path;
 		}
-		const config = await this.connection.workspace.getConfiguration({ scopeUri });
+		const config = await getClientConfiguration(this.connection, { scopeUri });
 		let python3Path = config?.beanLsp?.python3Path || config?.beancount?.python3Path || 'python3';
 		python3Path = expandPythonPath(python3Path);
 

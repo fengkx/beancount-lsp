@@ -34,6 +34,10 @@ export class RenameFeature {
 	/**
 	 * Registers the rename handlers with the language server connection
 	 */
+	getCapabilities(): lsp.ServerCapabilities {
+		return { renameProvider: { prepareProvider: true } };
+	}
+
 	register(connection: lsp.Connection): void {
 		connection.onPrepareRename((params) => this.onPrepareRename(params));
 		connection.onRenameRequest((params) => this.onRename(params));
@@ -281,7 +285,10 @@ export class RenameFeature {
 		switch (kind) {
 			case 'account': {
 				if (newName !== newName.trim()) {
-					throw new ResponseError(ErrorCodes.InvalidParams, 'Invalid account name: no leading/trailing spaces');
+					throw new ResponseError(
+						ErrorCodes.InvalidParams,
+						'Invalid account name: no leading/trailing spaces',
+					);
 				}
 				const parts = newName.split(':');
 				if (parts.length < 2 || parts.some(p => p.length === 0)) {

@@ -1,6 +1,14 @@
 import { Logger } from '@bean-lsp/shared';
 import { Big } from 'big.js';
-import { Connection, InlayHint, InlayHintKind, Position, Range, TextEdit } from 'vscode-languageserver';
+import {
+	Connection,
+	InlayHint,
+	InlayHintKind,
+	Position,
+	Range,
+	ServerCapabilities,
+	TextEdit,
+} from 'vscode-languageserver';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { DocumentStore } from '../document-store';
 import { Trees } from '../trees';
@@ -12,6 +20,7 @@ import {
 	hasOnlyOneIncompleteAmount,
 	Posting,
 } from '../utils/balance-checker';
+import { getClientConfiguration } from '../utils/client-configuration';
 import { Amount, Feature, RealBeancountManager } from './types';
 
 // Create a logger for this feature
@@ -34,6 +43,10 @@ export class InlayHintFeature implements Feature {
 		private readonly beanMgr?: RealBeancountManager,
 	) {}
 
+	getCapabilities(): ServerCapabilities {
+		return { inlayHintProvider: { resolveProvider: false } };
+	}
+
 	register(connection: Connection): void {
 		// Register the inlay hint provider
 		connection.onRequest(
@@ -42,7 +55,7 @@ export class InlayHintFeature implements Feature {
 				try {
 					const document = await this.documents.retrieve(params.textDocument.uri);
 					if (this.inlayHintsEnabled === null) {
-						const beanLspSettings = await connection.workspace.getConfiguration({
+						const beanLspSettings = await getClientConfiguration(connection, {
 							scopeUri: params.textDocument.uri,
 							section: 'beanLsp',
 						});
