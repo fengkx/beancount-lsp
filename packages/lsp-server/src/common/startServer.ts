@@ -178,7 +178,10 @@ export function startServer(
 			codeActionKinds: ['quickfix'],
 		};
 
-		if (typeof beanMgrFactory === 'function') {
+		// Standalone clients may omit trust. The VS Code desktop bundle requires explicit consent.
+		const trusted = params.initializationOptions?.workspaceTrusted;
+		const allowRuntime = options.isBrowser || trusted === true || (!__VSCODE__ && trusted === undefined);
+		if (allowRuntime && typeof beanMgrFactory === 'function') {
 			beanMgr = new ContextualBeancountManager(connection, documents, contextRegistry, beanMgrFactory);
 		}
 		features.push(new DiagnosticsFeature(documents, trees, optionsManager, beanMgr));

@@ -188,19 +188,25 @@ export function createClientOptions(options: ClientOptions): LanguageClientOptio
 		clientLogger.info(`File ${e.fsPath} changed`);
 	});
 
+	const serverPaths = {
+		webTreeSitterWasmPath: options.webTreeSitterWasmPath,
+		globalStorageUri: options.globalStorageUri?.toString(),
+		extensionUri: options.extensionUri?.toString(),
+		beancountWorkerUrl: options.extensionUri
+			? vscode.Uri.joinPath(options.extensionUri, 'server', 'beancount-worker.js').toString()
+			: undefined,
+	};
+
 	return {
 		documentSelector: ['beancount'],
 		synchronize: {
 			fileEvents: watcher,
 		},
-		initializationOptions: {
-			webTreeSitterWasmPath: options.webTreeSitterWasmPath,
-			globalStorageUri: options.globalStorageUri?.toString(),
-			extensionUri: options.extensionUri?.toString(),
-			beancountWorkerUrl: options.extensionUri
-				? vscode.Uri.joinPath(options.extensionUri, 'server', 'beancount-worker.js').toString()
-				: undefined,
-		},
+		// The client survives server restarts, so read trust on each initialization.
+		initializationOptions: () => ({
+			...serverPaths,
+			workspaceTrusted: vscode.workspace.isTrusted === true,
+		}),
 	};
 }
 

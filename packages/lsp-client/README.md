@@ -37,6 +37,10 @@ It can be run fully in a browser, which means you can use it in [VSCode for Web]
 
 - **Rename Symbol**: Safely rename accounts, commodities, tags, and payees across your entire codebase ([rename](https://microsoft.github.io/language-server-protocol/specification/#textDocument_rename))
 
+## Workspace Trust
+
+In Restricted Mode, the desktop extension keeps completion, navigation, formatting and built-in diagnostics available. It ignores workspace overrides of `beanLsp.python3Path` and does not run Python or `bean-query`, even with a user-configured interpreter. Granting trust restarts the language server automatically. The web extension continues to use its WebAssembly runtime.
+
 ## Configuration
 
 The extension provides several configuration options to customize its behavior:

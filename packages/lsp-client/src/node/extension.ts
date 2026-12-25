@@ -77,23 +77,36 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	// Set up configuration watchers
 	setupConfigurationWatchers(extensionContext);
 
-	// Register the restart command
-	let disposable = vscode.commands.registerCommand(RESTART_LANGUAGE_SERVER_COMMAND, async () => {
-		vscode.window.showInformationMessage('Restarting Beancount Language Server...');
-
-		if (client) {
-			await client.stop();
-			await client.start();
-		}
-	});
-
-	context.subscriptions.push(disposable);
-
-	// Start the client. This will also launch the server
+	const trustedAtStart = vscode.workspace.isTrusted;
 	await client.start();
 
-	// Setup queue init
-	setupQueueInit(extensionContext);
+	const restart = async () => {
+		await client.restart();
+		await setupQueueInit(extensionContext);
+	};
+	context.subscriptions.push(
+		vscode.commands.registerCommand(RESTART_LANGUAGE_SERVER_COMMAND, async () => {
+			vscode.window.showInformationMessage('Restarting Beancount Language Server...');
+			await restart();
+		}),
+		vscode.workspace.onDidGrantWorkspaceTrust(async () => {
+			try {
+				await restart();
+			} catch (error) {
+				clientLogger.error(`Failed to restart after workspace trust was granted: ${error}`);
+				vscode.window.showErrorMessage(
+					'Failed to enable Beancount runtime. Restart the language server to retry.',
+				);
+			}
+		}),
+	);
+
+	// Trust may have been granted while the first server was starting.
+	if (!trustedAtStart && vscode.workspace.isTrusted) {
+		await restart();
+	} else {
+		void setupQueueInit(extensionContext);
+	}
 
 	// Setup inlay hints
 	setupInlayHints(extensionContext);

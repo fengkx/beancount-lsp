@@ -22,7 +22,9 @@
 	"main": "./dist/node/extension.js",
 	"capabilities": {
 		"untrustedWorkspaces": {
-			"supported": true
+			"supported": "limited",
+			"description": "Python-based Beancount features require a trusted workspace.",
+			"restrictedConfigurations": ["beanLsp.python3Path"]
 		},
 		"virtualWorkspaces": true,
 		"languageModel": {
@@ -340,7 +342,7 @@
 	},
 	"scripts": {
 		"vscode:prepublish": "npm run build",
-		"build": "vitest run scripts/update-input-schema.spec.mts scripts/make-word-pattern.spec.mts scripts/vsce-minimatch-compat.spec.mts && node scripts/make-word-pattern.js --check && tsup",
+		"build": "vitest run scripts/workspace-trust.spec.mts scripts/update-input-schema.spec.mts scripts/make-word-pattern.spec.mts scripts/vsce-minimatch-compat.spec.mts && node scripts/make-word-pattern.js --check && tsup",
 		"check": "node scripts/make-word-pattern.js --check",
 		"generate:word-pattern": "node scripts/make-word-pattern.js",
 		"check:word-pattern": "node scripts/make-word-pattern.js --check",
