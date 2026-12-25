@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.0.196
+
+- chore(lsp-client): bump version to 0.0.196 ([6c430ba](https://github.com/fengkx/beancount-lsp/commit/6c430ba))
+- fix(lsp): disable local Python runtime in Restricted Mode ([9254975](https://github.com/fengkx/beancount-lsp/commit/9254975))
+- chore(deps): update zod and vscode-languageclient ([c98ad98](https://github.com/fengkx/beancount-lsp/commit/c98ad98))
+
 ## v0.0.195
 
 - chore(lsp-client): bump version to 0.0.195 ([a6c1911](https://github.com/fengkx/beancount-lsp/commit/a6c1911))
