@@ -1,5 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ErrorCodes } from 'vscode-languageserver';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { type ClientCapabilities, ErrorCodes, RenameFile, ResourceOperationKind } from 'vscode-languageserver';
+import Parser from 'web-tree-sitter';
 
 const positionKinds = new Map<string, string>();
 const posKey = (line: number, character: number) => `${line}:${character}`;
@@ -84,10 +87,12 @@ vi.mock('../../common/features/position-utils', () => ({
 		positionKinds.get(posKey(p.line, p.character)) === 'narration' ? 'Old Narration' : null,
 }));
 
+import { DocumentStore } from '../../common/document-store';
 import { ReferencesFeature } from '../../common/features/references';
 import { RenameFeature } from '../../common/features/rename';
 import { SymbolKey, SymbolType } from '../../common/features/symbol-extractors';
-import { InMemoryDocumentStore, positionAt, rangeForOccurrence } from '../utils/test-server-harness';
+import { SourceSnapshotService } from '../../common/ledger/source-snapshot-service';
+import { InMemoryDocumentStore, makeFakeConnection, positionAt, rangeForOccurrence } from '../utils/test-server-harness';
 
 function makeSymbol(
 	type: typeof SymbolType[keyof typeof SymbolType],
@@ -217,6 +222,134 @@ describe('references + rename correctness', () => {
 			defsSpy.mockRestore();
 			removeFileSpy.mockRestore();
 		}
+	});
+
+	describe('account documents', () => {
+		const mainFile = 'file:///workspace/ledger/main.bean';
+		const ledger = [
+			'option "documents" "../statements"',
+			'option "documents" "/archive"',
+			'option "documents" "../statements/."',
+		].join('\n');
+		const statement = '2024-02-29 statement.pdf';
+		const oldStatement = 'file:///workspace/statements/Assets/Cash/2024-02-29%20statement.pdf';
+		const newStatement = 'file:///workspace/statements/Assets/Wallet/2024-02-29%20statement.pdf';
+		const supportsRename = {
+			documentChanges: true,
+			resourceOperations: [ResourceOperationKind.Rename],
+		};
+		let parser: Parser;
+
+		beforeAll(async () => {
+			await Parser.init({
+				wasmBinary: readFileSync(
+					new URL('../../../node_modules/web-tree-sitter/tree-sitter.wasm', import.meta.url),
+				),
+			});
+			parser = new Parser();
+			parser.setLanguage(
+				await Parser.Language.load(
+					fileURLToPath(
+						new URL('../../../../tree-sitter-beancount/tree-sitter-beancount.wasm', import.meta.url),
+					),
+				),
+			);
+		});
+
+		function setup(workspaceEdit: NonNullable<ClientCapabilities['workspace']>['workspaceEdit'], reachable = true) {
+			const { connection, listeners } = makeFakeConnection();
+			const subscribe = () => ({ dispose() {} });
+			const documents = new DocumentStore(Object.assign(connection, {
+				onDidOpenTextDocument: subscribe,
+				onDidChangeTextDocument: subscribe,
+				onDidCloseTextDocument: subscribe,
+				onWillSaveTextDocument: subscribe,
+				onWillSaveTextDocumentWaitUntil: subscribe,
+				onDidSaveTextDocument: subscribe,
+			}));
+			documents.setInitializeParams({ capabilities: { workspace: { workspaceEdit } } } as never);
+			vi.spyOn(documents, 'retrieve').mockImplementation(uri => docs.retrieve(uri));
+			const listFiles = vi.spyOn(documents, 'listDocumentFiles').mockImplementation(async directory =>
+				directory.endsWith('/statements/Assets/Cash')
+					? [statement, '2023-02-29 invalid date.pdf', 'notes.txt']
+					: ['2024-01-01 receipt.pdf']
+			);
+			const findConflict = vi.spyOn(documents, 'findDocumentConflict').mockResolvedValue(null);
+			const removeFile = vi.spyOn(documents, 'removeFile');
+			const withParseTree = vi.fn(async (mainUri: string, visit: (tree: Parser.Tree) => unknown) => {
+				expect(mainUri).toBe(mainFile);
+				const tree = parser.parse(ledger);
+				try {
+					return visit(tree);
+				} finally {
+					tree.delete();
+				}
+			});
+			const workspace = { uri: 'file:///', name: 'workspace' };
+			const sources = new SourceSnapshotService(documents, workspace.uri, mainFile);
+			if (reachable) {
+				sources.update(mainFile, ledger + '\ninclude "../../main.bean"', undefined, 'disk');
+				sources.update(uri, text, undefined, 'disk');
+			}
+			const feature = new RenameFeature(
+				documents,
+				{ invalidateCache() {}, withParseTree } as never,
+				symbolIndex,
+				async () => ({ id: sources.snapshot.contextId, workspace, mainFileUri: mainFile, sources }),
+			);
+			feature.register(connection);
+			const position = positionAt(text, 'Assets:Cash', 2);
+			positionKinds.set(posKey(position.line, position.character), 'account');
+			const requestRename = (newName = 'Assets:Wallet') =>
+				listeners['rename']![0]!({ textDocument: { uri }, position, newName });
+			return { listFiles, findConflict, removeFile, requestRename, withParseTree };
+		}
+
+		it('moves dated documents from each distinct root declared in the main ledger', async () => {
+			const { listFiles, findConflict, requestRename } = setup(supportsRename);
+			const edit = await requestRename();
+			const archiveOld = 'file:///archive/Assets/Cash/2024-01-01%20receipt.pdf';
+			const archiveNew = 'file:///archive/Assets/Wallet/2024-01-01%20receipt.pdf';
+			expect(listFiles.mock.calls).toEqual([
+				['file:///workspace/statements/Assets/Cash'],
+				['file:///archive/Assets/Cash'],
+			]);
+			expect(findConflict).toHaveBeenCalledExactlyOnceWith([newStatement, archiveNew]);
+			expect(edit).toEqual({
+				documentChanges: [
+					RenameFile.create(oldStatement, newStatement, { overwrite: false }),
+					RenameFile.create(archiveOld, archiveNew, { overwrite: false }),
+					expect.objectContaining({ textDocument: { uri, version: null }, edits: expect.any(Array) }),
+				],
+			});
+		});
+
+		it.each([
+			undefined,
+			{ documentChanges: true },
+			{ resourceOperations: [ResourceOperationKind.Rename] },
+		])('falls back to a text-only edit without both client capabilities (%j)', async capability => {
+			const { requestRename, listFiles, withParseTree } = setup(capability);
+			expect(await requestRename()).toEqual({ changes: { [uri]: expect.any(Array) } });
+			expect(listFiles).not.toHaveBeenCalled();
+			expect(withParseTree).not.toHaveBeenCalled();
+		});
+
+		it('rejects the whole rename before invalidating caches when a destination exists', async () => {
+			const { findConflict, removeFile, requestRename } = setup(supportsRename);
+			findConflict.mockResolvedValue(newStatement);
+			await expect(requestRename()).rejects.toMatchObject({
+				code: ErrorCodes.InvalidParams,
+				message: expect.stringContaining('/Assets/Wallet/2024-02-29 statement.pdf'),
+			});
+			expect(removeFile).not.toHaveBeenCalled();
+		});
+
+		it('keeps attachment lookup off for unrelated files in the same workspace', async () => {
+			const { requestRename, listFiles } = setup(supportsRename, false);
+			expect(await requestRename()).toEqual({ changes: { [uri]: expect.any(Array) } });
+			expect(listFiles).not.toHaveBeenCalled();
+		});
 	});
 
 	it('rename rejects invalid wrapper-prefixed or malformed names', async () => {

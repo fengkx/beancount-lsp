@@ -6,6 +6,7 @@ import {
 	Event,
 	InitializeParams,
 	Range,
+	ResourceOperationKind,
 	TextDocumentChangeEvent,
 	TextDocumentContentChangeEvent,
 	TextDocuments,
@@ -286,6 +287,41 @@ export class DocumentStore extends TextDocuments<TextDocument> {
 	protected async fallbackFileRead(_uri: string): Promise<ArrayBuffer> {
 		this.logger.warn('Client does not support FileRead capability');
 		return new ArrayBuffer(0);
+	}
+
+	get supportsDocumentRename(): boolean {
+		const edit = this._initializeParams?.capabilities.workspace?.workspaceEdit;
+		return edit?.documentChanges === true
+			&& edit.resourceOperations?.includes(ResourceOperationKind.Rename) === true;
+	}
+
+	private get supportsDocumentFileRequests(): boolean {
+		const capabilities = this._initializeParams?.capabilities as
+			| (InitializeParams['capabilities'] & { customMessage?: Record<string, boolean> })
+			| undefined;
+		const customMessages = capabilities?.customMessage;
+		return !!(customMessages?.[CustomMessages.ListDocumentFiles]
+			&& customMessages[CustomMessages.FindDocumentConflict]);
+	}
+
+	listDocumentFiles(directoryUri: string): Promise<string[]> {
+		return this.supportsDocumentFileRequests
+			? this._connection.sendRequest(CustomMessages.ListDocumentFiles, directoryUri)
+			: this.fallbackListDocumentFiles(directoryUri);
+	}
+
+	findDocumentConflict(uris: string[]): Promise<string | null> {
+		return this.supportsDocumentFileRequests
+			? this._connection.sendRequest(CustomMessages.FindDocumentConflict, uris)
+			: this.fallbackFindDocumentConflict(uris);
+	}
+
+	protected async fallbackListDocumentFiles(_directoryUri: string): Promise<string[]> {
+		return [];
+	}
+
+	protected async fallbackFindDocumentConflict(_uris: string[]): Promise<string | null> {
+		return null;
 	}
 
 	removeFile(uri: string): boolean {
