@@ -1,9 +1,10 @@
 import { glob } from 'fast-glob';
-import { readFile } from 'fs/promises';
-import { DocumentStore } from '../common/document-store';
-import { pathToFileURL } from 'url';
+import { constants } from 'node:fs';
+import { access, lstat, readdir, readFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 import { createConnection, ProposedFeatures } from 'vscode-languageserver/node';
 import { URI } from 'vscode-uri';
+import { DocumentStore } from '../common/document-store';
 import { ServerOptions, startServer } from '../common/startServer';
 import { beananagerFactory } from './beancount-manager';
 import { factory } from './storage';
@@ -17,6 +18,33 @@ class DocumentStoreInNode extends DocumentStore {
 			absolute: true,
 		});
 		return files.map((p) => pathToFileURL(p).toString());
+	}
+
+	protected override async fallbackListDocumentFiles(directoryUri: string): Promise<string[]> {
+		if (URI.parse(directoryUri).scheme !== 'file') return [];
+		try {
+			const directory = new URL(directoryUri);
+			await access(directory, constants.W_OK);
+			const entries = await readdir(directory, { withFileTypes: true });
+			return entries.filter(entry => entry.isFile()).map(entry => entry.name);
+		} catch (error) {
+			if (
+				['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EROFS'].includes((error as NodeJS.ErrnoException).code ?? '')
+			) return [];
+			throw error;
+		}
+	}
+
+	protected override async fallbackFindDocumentConflict(uris: string[]): Promise<string | null> {
+		for (const uri of uris) {
+			try {
+				await lstat(new URL(uri));
+				return uri;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+			}
+		}
+		return null;
 	}
 
 	protected override async fallbackFileRead(uri: string): Promise<ArrayBuffer> {

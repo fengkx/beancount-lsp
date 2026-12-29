@@ -87,6 +87,7 @@ export function startServer(
 	let optionsManager: BeancountOptionsManager;
 	let beanMgr: RealBeancountManager | undefined;
 	let contextRegistry: LedgerContextRegistry;
+	let ledgerContextsReady: Promise<void>;
 
 	connection.onInitialize(async (params: InitializeParams): Promise<InitializeResult> => {
 		documents.setInitializeParams(params);
@@ -169,7 +170,12 @@ export function startServer(
 		features.push(new DefinitionFeature(documents, trees, symbolIndex));
 		features.push(new ReferencesFeature(documents, trees, symbolIndex));
 		features.push(new FoldingRangeFeature(documents, trees));
-		features.push(new RenameFeature(documents, trees, symbolIndex));
+		features.push(
+			new RenameFeature(documents, trees, symbolIndex, async uri => {
+				await ledgerContextsReady;
+				return contextRegistry.forDocument(uri);
+			}),
+		);
 		features.push(new DocumentSymbolsFeature(documents, trees));
 		features.push(new DocumentLinksFeature(documents, trees));
 		features.push(new FormatterFeature(documents, trees));
@@ -372,7 +378,8 @@ export function startServer(
 			await symbolIndex.unleashFiles([]);
 		});
 
-		await contextRegistry.initialize();
+		ledgerContextsReady = contextRegistry.initialize();
+		await ledgerContextsReady;
 		optionsManager.setWorkspaceMainFiles(contextRegistry.all.map(context => ({
 			workspaceUri: context.workspace.uri,
 			mainFileUri: context.mainFileUri,

@@ -1,11 +1,14 @@
 import { Logger } from '@bean-lsp/shared';
 import * as lsp from 'vscode-languageserver';
 import { ErrorCodes, ResponseError } from 'vscode-languageserver';
+import { URI } from 'vscode-uri';
 import { DocumentStore } from '../document-store';
+import type { LedgerSourceContext } from '../ledger/context-registry';
 import { Trees } from '../trees';
 import { DefinitionFeature } from './definitions';
 import * as positionUtils from './position-utils';
 import { ReferencesFeature } from './references';
+import { planDocumentRenames } from './rename-documents';
 import { SymbolIndex } from './symbol-index';
 
 // Create a logger for the rename module
@@ -24,6 +27,7 @@ export class RenameFeature {
 		private readonly documents: DocumentStore,
 		private readonly trees: Trees,
 		readonly symbolIndex: SymbolIndex,
+		private readonly findLedger?: (uri: string) => Promise<LedgerSourceContext | null>,
 	) {
 		// Create a references feature to use for finding all references
 		this.references = new ReferencesFeature(documents, trees, symbolIndex);
@@ -230,9 +234,27 @@ export class RenameFeature {
 				Object.keys(changes).length
 			} files and ${allLocations.length} occurrences (${references.length} references, ${definitions.length} definitions)`,
 		);
-		this.invalidateAffectedUris(Object.keys(changes));
+		const fileRenames = target.kind === 'account' && target.currentName !== replacementText
+				&& this.documents.supportsDocumentRename
+			? await this.planAccountDocumentRenames(document.uri, target.currentName, replacementText)
+			: [];
 
-		return { changes };
+		this.invalidateAffectedUris(Object.keys(changes));
+		if (fileRenames.length === 0) return { changes };
+
+		return {
+			// A failed resource operation must precede any ledger text edits.
+			documentChanges: [
+				...fileRenames,
+				...Array.from(editsMap, ([uri, edits]) => lsp.TextDocumentEdit.create({ uri, version: null }, edits)),
+			],
+		};
+	}
+
+	private async planAccountDocumentRenames(uri: string, oldName: string, newName: string): Promise<lsp.RenameFile[]> {
+		const context = await this.findLedger?.(uri);
+		if (!context?.sources.snapshot.reachableUris.has(URI.parse(uri).toString())) return [];
+		return planDocumentRenames(this.documents, this.trees, context.mainFileUri, oldName, newName);
 	}
 
 	private invalidateAffectedUris(uris: string[]): void {
@@ -281,7 +303,10 @@ export class RenameFeature {
 		switch (kind) {
 			case 'account': {
 				if (newName !== newName.trim()) {
-					throw new ResponseError(ErrorCodes.InvalidParams, 'Invalid account name: no leading/trailing spaces');
+					throw new ResponseError(
+						ErrorCodes.InvalidParams,
+						'Invalid account name: no leading/trailing spaces',
+					);
 				}
 				const parts = newName.split(':');
 				if (parts.length < 2 || parts.some(p => p.length === 0)) {

@@ -320,6 +320,8 @@ export function setupCustomMessageHandlers(ctx: ExtensionContext<'browser' | 'no
 		params.capabilities['customMessage'] = {
 			[CustomMessages.ListBeanFile]: true,
 			[CustomMessages.FileRead]: true,
+			[CustomMessages.ListDocumentFiles]: true,
+			[CustomMessages.FindDocumentConflict]: true,
 		};
 		return originalInitialize(connection, params);
 	};
@@ -337,6 +339,30 @@ export function setupCustomMessageHandlers(ctx: ExtensionContext<'browser' | 'no
 			return f.toString();
 		});
 		return uriStrings;
+	});
+
+	ctx.client.onRequest(CustomMessages.ListDocumentFiles, async (raw: string): Promise<string[]> => {
+		const uri = vscode.Uri.parse(raw);
+		if (!vscode.workspace.fs.isWritableFileSystem(uri.scheme)) return [];
+		try {
+			const entries = await vscode.workspace.fs.readDirectory(uri);
+			return entries.filter(([, type]) => type === vscode.FileType.File).map(([name]) => name);
+		} catch (error) {
+			if (error instanceof vscode.FileSystemError && error.code === 'FileNotFound') return [];
+			throw error;
+		}
+	});
+
+	ctx.client.onRequest(CustomMessages.FindDocumentConflict, async (uris: string[]): Promise<string | null> => {
+		for (const raw of uris) {
+			try {
+				await vscode.workspace.fs.stat(vscode.Uri.parse(raw));
+				return raw;
+			} catch (error) {
+				if (!(error instanceof vscode.FileSystemError) || error.code !== 'FileNotFound') throw error;
+			}
+		}
+		return null;
 	});
 
 	ctx.client.onRequest(CustomMessages.FileRead, async (raw: string): Promise<number[]> => {
