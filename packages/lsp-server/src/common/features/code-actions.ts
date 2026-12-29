@@ -17,6 +17,10 @@ export class CodeActionFeature implements Feature {
 		private readonly beanMgr?: RealBeancountManager,
 	) {}
 
+	getCapabilities(): lsp.ServerCapabilities {
+		return { codeActionProvider: { codeActionKinds: ['quickfix'] } };
+	}
+
 	register(connection: lsp.Connection): void {
 		connection.onCodeAction(async (params): Promise<(lsp.Command | lsp.CodeAction)[]> => {
 			try {

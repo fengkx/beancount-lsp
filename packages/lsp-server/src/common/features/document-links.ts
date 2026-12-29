@@ -26,6 +26,10 @@ export class DocumentLinksFeature {
 	/**
 	 * Registers the document links handler with the language server connection
 	 */
+	getCapabilities(): lsp.ServerCapabilities {
+		return { documentLinkProvider: { resolveProvider: true } };
+	}
+
 	register(connection: lsp.Connection): void {
 		connection.onDocumentLinks((params) => this.onDocumentLinks(params));
 		connection.onDocumentLinkResolve((link) => this.onDocumentLinkResolve(link));

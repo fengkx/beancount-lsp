@@ -1,9 +1,12 @@
 import type { BeancountRuntimeStatusParams } from '@bean-lsp/shared';
-import { Connection } from 'vscode-languageserver';
+import { Connection, Disposable, ServerCapabilities } from 'vscode-languageserver';
 import { DocumentStore } from '../document-store';
 import type { RuntimeInputMode, SnapshotResult, SourceRevision } from '../ledger/snapshots';
 
 export interface Feature {
+	getCapabilities?(): ServerCapabilities;
+	/** Use as an alternative to declaring this capability in the initialize result. */
+	registerDynamically?(connection: Connection): Promise<Disposable>;
 	register(connection: Connection): unknown;
 }
 

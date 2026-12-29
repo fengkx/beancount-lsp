@@ -20,6 +20,10 @@ export class DefinitionFeature {
 		private readonly symbolIndex: SymbolIndex,
 	) {}
 
+	getCapabilities(): lsp.ServerCapabilities {
+		return { definitionProvider: true };
+	}
+
 	register(connection: lsp.Connection): void {
 		connection.onDefinition((params) => this.onDefinition(params));
 	}

@@ -1,14 +1,17 @@
 import { TOKEN_MODIFIERS, TOKEN_TYPES, TokenTypes } from '@bean-lsp/shared';
+import { LANGUAGE_ID } from '@bean-lsp/shared/constraint/language';
 import {
+	ClientCapabilities,
 	Connection,
 	SemanticTokens,
 	SemanticTokensDelta,
 	SemanticTokensDeltaParams,
 	SemanticTokensEdit,
+	SemanticTokensOptions,
 	SemanticTokensParams,
 	SemanticTokensRangeParams,
-	SemanticTokensRegistrationOptions,
 	SemanticTokensRegistrationType,
+	ServerCapabilities,
 } from 'vscode-languageserver';
 import type Parser from 'web-tree-sitter';
 import type { Tree } from 'web-tree-sitter';
@@ -23,6 +26,12 @@ import {
 	sortAndPackAbsTokens,
 	TOKEN_STRIDE,
 } from './token-builder';
+
+const semanticTokensOptions: SemanticTokensOptions = {
+	legend: { tokenModifiers: TOKEN_MODIFIERS, tokenTypes: TOKEN_TYPES },
+	full: { delta: true },
+	range: true,
+};
 
 const DEFINITION_MODIFIER = 1 << TOKEN_MODIFIERS.indexOf('definition');
 
@@ -251,21 +260,36 @@ export class SemanticTokenFeature implements Feature {
 	private readonly stateByUri = new Map<string, CachedSemanticTokensState>();
 	private resultSeq = 0;
 
-	constructor(private readonly documents: DocumentStore, private readonly trees: Trees) {}
-	register(connection: Connection): void {
-		const semanticTokensRegistrationOptions: SemanticTokensRegistrationOptions = {
-			documentSelector: [{ language: 'beancount' }],
-			legend: { tokenModifiers: TOKEN_MODIFIERS, tokenTypes: TOKEN_TYPES },
-			full: { delta: true },
-			range: true,
-		};
-		connection.client.register(SemanticTokensRegistrationType.type, semanticTokensRegistrationOptions);
+	private readonly useDynamicRegistration: boolean;
+
+	constructor(
+		private readonly documents: DocumentStore,
+		private readonly trees: Trees,
+		clientCapabilities?: ClientCapabilities,
+	) {
+		this.useDynamicRegistration = clientCapabilities?.textDocument?.semanticTokens?.dynamicRegistration === true;
+	}
+
+	getCapabilities(): ServerCapabilities {
+		if (this.useDynamicRegistration) return {};
+		return { semanticTokensProvider: semanticTokensOptions };
+	}
+
+	registerDynamically(connection: Connection) {
+		return connection.client.register(SemanticTokensRegistrationType.type, {
+			...semanticTokensOptions,
+			documentSelector: [{ language: LANGUAGE_ID }],
+		});
+	}
+
+	register(connection: Connection) {
 		connection.languages.semanticTokens.on(this.provideSemanticToken.bind(this));
 		connection.languages.semanticTokens.onDelta(this.provideSemanticTokenDelta.bind(this));
 		connection.languages.semanticTokens.onRange(this.provideSemanticTokenRange.bind(this));
 		this.documents.onDidClose?.(event => {
 			this.stateByUri.delete(event.document.uri);
 		});
+		return this.useDynamicRegistration ? this.registerDynamically(connection) : undefined;
 	}
 
 	private nextResultId(): string {
@@ -379,9 +403,10 @@ export class SemanticTokenFeature implements Feature {
 				return { resultId: state.resultId, edits: [] };
 			}
 			if (incrementalEdit) {
-				const edits = incrementalEdit.deleteCount === 0 && (!incrementalEdit.data || incrementalEdit.data.length === 0)
-					? []
-					: [incrementalEdit];
+				const edits =
+					incrementalEdit.deleteCount === 0 && (!incrementalEdit.data || incrementalEdit.data.length === 0)
+						? []
+						: [incrementalEdit];
 				return { resultId: state.resultId, edits };
 			}
 			return {
